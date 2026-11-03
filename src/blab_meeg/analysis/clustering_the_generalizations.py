@@ -9,10 +9,51 @@
 #                  on the 2D (train_time x test_time) matrix
 #
 #   "contrast"  -> paired test between two TGM matrices
-#                  (two-tailed)
+#                  (two-tailed), after offset-alignment
 #
 # Clustering is done on the 2D grid with adjacency in both
 # dimensions (train time and test time).
+#
+# Parallelism:
+#   - Analyses are parallelized at the outer level
+#     (N_ANALYSES_IN_PARALLEL workers).
+#   - Permutations inside each analysis are parallelized at
+#     the inner level (N_JOBS_PERMUTATIONS).
+#   - Set one of them to 1 depending on which strategy you want.
+#
+# NEW (relative to previous version):
+#   - analysis_part is a PER-JOB parameter, not global.
+#     This allows mixing part 1 (Q7a: duration, relevance
+#     collapsed) and part 2 (Q7b: relevance) in the same run.
+#   - VS_CHANCE_SPECS and Q7_CONTRASTS define exactly which
+#     analyses to run, in filename-identical form to the decoder.
+#   - Target is excluded from Q7b (low trials + motor confound).
+#   - Q7b now runs at all three durations (500, 1000, 1500 ms).
+#   - OFFSET ALIGNMENT for contrasts:
+#       * vs_chance: full matrices (train = test = [-200,
+#         duration + 500] ms).
+#       * contrast : each matrix is cropped to its own last
+#         POST_STIMULUS_TEST_MS ms (= the post-offset window
+#         [offset, offset + POST_STIMULUS_TEST_MS]) and time
+#         axes are re-aligned so that 0 = offset. After this,
+#         all durations have the same shape and the same
+#         offset-relative time axis, making them directly
+#         comparable. The contrasts therefore ask whether the
+#         post-offset representational structure generalises
+#         differently across durations / relevance levels.
+#   - REPORTING TABLES:
+#       * Per-analysis cluster detail CSV (one row per cluster).
+#       * Per-analysis summary CSV (one row per analysis):
+#         n_significant_clusters, best_cluster_p,
+#         best_cluster_train_ms, best_cluster_test_ms,
+#         best_cluster_peak_T, best_cluster_direction.
+#       * Master tables combined across analyses:
+#         ALL_Q7_clusters_table.csv
+#         ALL_Q7_analyses_summary.csv
+#       * Contrast tables now include a `signed_direction`
+#         column ("A > B" / "A < B") derived from the mean
+#         t-value inside the cluster, to make interpretation
+#         unambiguous.
 # ============================================================
 
 import sys
@@ -27,9 +68,10 @@ from scipy import sparse
 
 from mne.stats import (
     permutation_cluster_1samp_test,
-    permutation_cluster_test,
     combine_adjacency,
 )
+
+from joblib import Parallel, delayed
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from utils.paths import create_output_folders
@@ -39,19 +81,49 @@ from utils.paths import create_output_folders
 # 1. USER SETTINGS
 # ============================================================
 
-N_PERMUTATIONS = 5000
+N_PERMUTATIONS = 10000
 CLUSTER_FORMING_ALPHA = 0.05
 CLUSTER_ALPHA = 0.05
 RANDOM_STATE = 19
-N_JOBS = 1
+
+# ------------------------------------------------------------
+# Parallelism
+# ------------------------------------------------------------
+# Strategy A: parallelize analyses (recommended when you have
+# many analyses). Set N_JOBS_PERMUTATIONS=1 in that case.
+#
+# Strategy B: parallelize permutations inside one analysis
+# (recommended when you have few analyses). Set
+# N_ANALYSES_IN_PARALLEL=1 in that case.
+#
+# Do not enable both at full capacity.
+#
+# With 32 cores but limited RAM, Strategy B is recommended:
+# only one analysis is alive at a time, so peak RAM stays
+# low (~2 GB) regardless of n_jobs.
+# ------------------------------------------------------------
+
+N_ANALYSES_IN_PARALLEL = 1     
+N_JOBS_PERMUTATIONS = 6      
+
+# ------------------------------------------------------------
+# Decoder configuration (must match the decoder)
+# ------------------------------------------------------------
+# NOTE: ANALYSIS_PART is no longer used globally. Each job
+# declares its own analysis_part via VS_CHANCE_SPECS /
+# Q7_CONTRASTS below. Kept here only as documentation of the
+# default value.
+# ------------------------------------------------------------
+ANALYSIS_PART = 1               # (legacy default, unused)
+
+PRE_STIMULUS_MS = -200
+POST_STIMULUS_TEST_MS = 500
+TGM_MODE = "matrix"             # only "matrix" is supported here
 
 # Modo de significancia:
 # "vs_chance" -> one-sample against 0.5
 # "contrast"  -> paired between two TGM matrices
-RUN_MODE = "vs_chance"
-
-# Janela pós-estímulo usada para construir os nomes dos ficheiros
-POST_STIMULUS_TEST_MS = 500
+RUN_MODES = ["contrast"]
 
 
 # ============================================================
@@ -103,6 +175,9 @@ CATEGORY_COMPARISONS = [
 # ============================================================
 #
 # Must match the decoder's build_q7_analyses exactly.
+#
+# analysis_part is now a required argument so that every call
+# is explicit and mixing part1/part2 in the same run is safe.
 # ============================================================
 
 
@@ -112,11 +187,18 @@ def build_q7_analysis_name(
     relevance,
     train_window,
     test_window,
+    analysis_part,
 ):
-    return (
+    base = (
+        f"part{analysis_part}_"
         f"{comparison_name}"
         f"_duration_{duration}ms"
-        f"_relevance_{relevance}"
+    )
+    if analysis_part == 2 and relevance is not None:
+        base += f"_relevance_{relevance}"
+
+    return (
+        f"{base}"
         f"_train_{int(train_window[0] * 1000)}"
         f"_to_{int(train_window[1] * 1000)}"
         f"_test_{int(test_window[0] * 1000)}"
@@ -125,12 +207,79 @@ def build_q7_analysis_name(
 
 
 def duration_to_windows(duration, post_stimulus_test_ms=POST_STIMULUS_TEST_MS):
-    train_window = (0.0, duration / 1000.0)
-    test_window = (
-        duration / 1000.0,
-        duration / 1000.0 + post_stimulus_test_ms / 1000.0,
-    )
-    return train_window, test_window
+    """
+    In 'full_window' mode, train and test windows are the same:
+    [-200 ms, duration + post_stimulus_test_ms]
+    """
+    start_s = PRE_STIMULUS_MS / 1000.0
+    end_s = (duration + post_stimulus_test_ms) / 1000.0
+    return (start_s, end_s), (start_s, end_s)
+
+
+# ============================================================
+# 3b. OFFSET ALIGNMENT (used only by the contrasts)
+# ============================================================
+
+
+def align_matrix_to_offset(
+    X,
+    times_train,
+    times_test,
+    duration_ms,
+    offset_window_ms=POST_STIMULUS_TEST_MS,
+):
+    """
+    Crop a TGM matrix to the post-offset window and re-align
+    times relative to the offset (0 = offset).
+
+    In 'full_window' mode the decoder produces matrices with:
+        train = test = [-200 ms, duration + post_stimulus_test_ms]
+
+    so the offset (stimulus disappearance) is at `duration_ms`.
+    The last `offset_window_ms` of the matrix is exactly the
+    window [offset, offset + offset_window_ms].
+
+    After cropping, matrices from different durations have the
+    SAME shape and the SAME offset-relative time axis, making
+    them directly comparable in a paired contrast.
+
+    Parameters
+    ----------
+    X : (n_subjects, n_train, n_test)
+    times_train, times_test : 1D arrays in SECONDS
+    duration_ms : stimulus duration (ms)
+    offset_window_ms : length of post-offset window (ms)
+
+    Returns
+    -------
+    X_cropped : (n_subjects, n_off_train, n_off_test)
+    times_train_off : 1D array in SECONDS relative to offset
+    times_test_off  : 1D array in SECONDS relative to offset
+    """
+    times_train_ms = times_train * 1000.0
+    times_test_ms = times_test * 1000.0
+
+    start_ms = float(duration_ms)
+    end_ms = float(duration_ms + offset_window_ms)
+
+    train_mask = (times_train_ms >= start_ms) & (times_train_ms <= end_ms)
+    test_mask = (times_test_ms >= start_ms) & (times_test_ms <= end_ms)
+
+    if train_mask.sum() == 0 or test_mask.sum() == 0:
+        raise ValueError(
+            f"No samples in offset window [{start_ms}, {end_ms}] ms "
+            f"for duration {duration_ms}. "
+            f"Train range: [{times_train_ms[0]:.1f}, {times_train_ms[-1]:.1f}], "
+            f"Test range : [{times_test_ms[0]:.1f}, {times_test_ms[-1]:.1f}]"
+        )
+
+    X_cropped = X[:, train_mask, :][:, :, test_mask]
+
+    # Convert back to seconds (consistent with loaders/plotters)
+    times_train_off_s = (times_train_ms[train_mask] - duration_ms) / 1000.0
+    times_test_off_s = (times_test_ms[test_mask] - duration_ms) / 1000.0
+
+    return X_cropped, times_train_off_s, times_test_off_s
 
 
 # ============================================================
@@ -157,10 +306,11 @@ def load_subject_tgm_matrix(
     """
     Load one subject's TGM matrix.
 
-    Returns (times_train, times_test, mean_scores) or raises.
+    The decoder writes:
+        {subject}_Q7_{TGM_MODE}_{analysis_name}.npz
     """
     folder = get_subject_decoding_folder(subjects_root, subject)
-    filename = f"{subject}_Q7_{analysis_name}.npz"
+    filename = f"{subject}_Q7_{TGM_MODE}_{analysis_name}.npz"
     path = folder / filename
 
     if not path.exists():
@@ -250,10 +400,6 @@ def build_2d_adjacency(n_train, n_test):
     """
     Build a sparse adjacency matrix for a 2D grid of shape
     (n_train, n_test) with 4-connectivity (no diagonal edges).
-
-    Returns
-    -------
-    adjacency : sparse csr_matrix of shape (n_train*n_test, n_train*n_test)
     """
     adj_train = np.zeros((n_train, n_train))
     for i in range(n_train - 1):
@@ -290,7 +436,6 @@ def cluster_test_vs_chance(
 
     n_subjects, n_train, n_test = X.shape
 
-    # Flatten space
     X_flat = X.reshape(n_subjects, n_train * n_test) - chance
 
     adjacency = build_2d_adjacency(n_train, n_test)
@@ -308,6 +453,7 @@ def cluster_test_vs_chance(
     print(f"t threshold       : {threshold:.4f}")
     print(f"permutations      : {n_permutations}")
     print(f"cluster alpha     : {cluster_forming_alpha}")
+    print(f"n_jobs            : {n_jobs}")
     print("=" * 70)
 
     T_obs, clusters, cluster_pv, H0 = permutation_cluster_1samp_test(
@@ -348,7 +494,14 @@ def cluster_test_paired(
     n_jobs=1,
 ):
     """
-    Paired, two-tailed cluster test between two matrices.
+    Paired, two-tailed cluster test between two TGM matrices.
+
+    For each subject, compute the paired difference
+    D = X_a - X_b, then run a one-sample cluster-based sign
+    permutation test on D against zero (two-tailed). This
+    preserves the within-subject pairing: the null distribution
+    is built by randomly flipping the sign of each subject's
+    difference vector.
 
     X_a, X_b : (n_subjects, n_train, n_test)
     """
@@ -360,8 +513,8 @@ def cluster_test_paired(
 
     n_subjects, n_train, n_test = X_a.shape
 
-    X_a_flat = X_a.reshape(n_subjects, n_train * n_test)
-    X_b_flat = X_b.reshape(n_subjects, n_train * n_test)
+    D = X_a - X_b
+    D_flat = D.reshape(n_subjects, n_train * n_test)
 
     adjacency = build_2d_adjacency(n_train, n_test)
 
@@ -370,20 +523,21 @@ def cluster_test_paired(
 
     print()
     print("=" * 70)
-    print("CLUSTER TEST PAIRED (two-tailed)")
+    print("CLUSTER TEST PAIRED (two-tailed, sign permutation)")
     print("=" * 70)
     print(f"n_subjects        : {n_subjects}")
     print(f"matrix shape      : {n_train} x {n_test}")
     print(f"t threshold       : {threshold:.4f}")
     print(f"permutations      : {n_permutations}")
     print(f"cluster alpha     : {cluster_forming_alpha}")
+    print(f"n_jobs            : {n_jobs}")
     print("=" * 70)
 
-    T_obs, clusters, cluster_pv, H0 = permutation_cluster_test(
-        [X_a_flat, X_b_flat],
+    T_obs, clusters, cluster_pv, H0 = permutation_cluster_1samp_test(
+        D_flat,
         threshold=threshold,
         n_permutations=n_permutations,
-        tail=0,
+        tail=0,                     # 0 = two-tailed
         adjacency=adjacency,
         n_jobs=n_jobs,
         seed=random_state,
@@ -455,7 +609,6 @@ def build_cluster_information(
         tr_min, tr_max = int(tr_idx.min()), int(tr_idx.max())
         te_min, te_max = int(te_idx.min()), int(te_idx.max())
 
-        # Peak (max |T|)
         T_sub = T_obs[tr_min : tr_max + 1, te_min : te_max + 1]
         peak_local = np.unravel_index(
             np.argmax(np.abs(T_sub)), T_sub.shape
@@ -463,7 +616,6 @@ def build_cluster_information(
         peak_tr = tr_min + peak_local[0]
         peak_te = te_min + peak_local[1]
 
-        # Mass = sum of |T| in cluster
         mass = float(np.abs(T_obs[mask]).sum())
 
         info_list.append(
@@ -531,10 +683,8 @@ def plot_tgm_with_clusters(
     ax.axhline(0, linestyle=":", color="gray", linewidth=1)
     ax.axvline(0, linestyle=":", color="gray", linewidth=1)
 
-    # Overlay significant clusters
     for info in cluster_info:
         mask = info["mask"]
-        # Draw contour around the cluster
         ax.contour(
             times_test_ms,
             times_train_ms,
@@ -543,7 +693,6 @@ def plot_tgm_with_clusters(
             colors="lime",
             linewidths=2,
         )
-        # Add p-value text at cluster centroid
         tr_idx, te_idx = np.where(mask)
         cx = times_test_ms[int(te_idx.mean())]
         cy = times_train_ms[int(tr_idx.mean())]
@@ -596,9 +745,7 @@ def save_cluster_npz(
     clusters_summary = []
     for info in cluster_info:
         clusters_summary.append(
-            {
-                k: v for k, v in info.items() if k != "mask"
-            }
+            {k: v for k, v in info.items() if k != "mask"}
         )
 
     payload = {
@@ -625,42 +772,159 @@ def save_cluster_npz(
     print(f"Cluster results saved to:\n{output_path}")
 
 
+def signed_direction_label(mean_T):
+    """
+    For contrast clusters: interpret the sign of mean T inside
+    the cluster as the direction of the effect (A vs B).
+    """
+    if mean_T > 0:
+        return "A > B"
+    elif mean_T < 0:
+        return "A < B"
+    return "A == B"
+
+
 def build_cluster_table(
     results,
     cluster_info,
-    times_train,
-    times_test,
     analysis_name,
     run_mode,
+    comparison_name="",
+    duration="",
+    relevance="",
+    analysis_part="",
     label_a="",
     label_b="",
 ):
+    """
+    One row per significant cluster.
+
+    Columns include:
+      run_mode, comparison_name, duration_ms, relevance,
+      analysis_part, analysis_name, label_a, label_b,
+      cluster_id, train/test start/end/peak ms, peak_T, mean_T,
+      sum_T, mass, p_value, n_points, n_subjects, tail,
+      direction, signed_direction.
+
+    `signed_direction` is only meaningful for contrasts
+    ("A > B" / "A < B"); for vs_chance it is left empty.
+    """
     rows = []
+    T_obs = results["T_obs"]
 
     for info in cluster_info:
-        row = {
-            "run_mode": run_mode,
-            "analysis_name": analysis_name,
-            "label_a": label_a,
-            "label_b": label_b,
-            "cluster_id": info["cluster_id"],
-            "train_start_ms": info["train_start_ms"],
-            "train_end_ms": info["train_end_ms"],
-            "test_start_ms": info["test_start_ms"],
-            "test_end_ms": info["test_end_ms"],
-            "peak_train_ms": info["peak_train_ms"],
-            "peak_test_ms": info["peak_test_ms"],
-            "peak_T": info["peak_T"],
-            "mass": info["mass"],
-            "p_value": info["p_value"],
-            "n_points": info["n_points"],
-            "n_subjects": results["n_subjects"],
-            "tail": results["tail"],
-            "direction": results["direction"],
-        }
-        rows.append(row)
+        mask = info["mask"]
+        mean_T = float(T_obs[mask].mean())
+        sum_T = float(T_obs[mask].sum())
+
+        rows.append(
+            {
+                "run_mode": run_mode,
+                "comparison_name": comparison_name,
+                "duration_ms": duration,
+                "relevance": "" if relevance is None else relevance,
+                "analysis_part": analysis_part,
+                "analysis_name": analysis_name,
+                "label_a": label_a,
+                "label_b": label_b,
+                "cluster_id": info["cluster_id"],
+                "train_start_ms": info["train_start_ms"],
+                "train_end_ms": info["train_end_ms"],
+                "test_start_ms": info["test_start_ms"],
+                "test_end_ms": info["test_end_ms"],
+                "peak_train_ms": info["peak_train_ms"],
+                "peak_test_ms": info["peak_test_ms"],
+                "peak_T": info["peak_T"],
+                "mean_T": mean_T,
+                "sum_T": sum_T,
+                "mass": info["mass"],
+                "p_value": info["p_value"],
+                "n_points": info["n_points"],
+                "n_subjects": results["n_subjects"],
+                "tail": results["tail"],
+                "direction": results["direction"],
+                "signed_direction": (
+                    signed_direction_label(mean_T)
+                    if run_mode == "contrast"
+                    else ""
+                ),
+            }
+        )
 
     return pd.DataFrame(rows)
+
+
+def build_analysis_summary(
+    results,
+    cluster_info,
+    run_mode,
+    analysis_name,
+    comparison_name="",
+    duration="",
+    relevance="",
+    analysis_part="",
+    label_a="",
+    label_b="",
+):
+    """
+    One row per analysis. Reports:
+      - n_significant_clusters
+      - best (smallest p, tie-break on mass) cluster:
+          * p
+          * train/test window (as strings)
+          * peak_T
+          * direction (signed for contrasts, "AUC > chance"
+            for vs_chance)
+    """
+    base = {
+        "run_mode": run_mode,
+        "comparison_name": comparison_name,
+        "duration_ms": duration,
+        "relevance": "" if relevance is None else relevance,
+        "analysis_part": analysis_part,
+        "analysis_name": analysis_name,
+        "label_a": label_a,
+        "label_b": label_b,
+        "n_subjects": results["n_subjects"],
+        "tail": results["tail"],
+    }
+
+    if not cluster_info:
+        base.update(
+            {
+                "n_significant_clusters": 0,
+                "best_cluster_p": np.nan,
+                "best_cluster_train_ms": "",
+                "best_cluster_test_ms": "",
+                "best_cluster_peak_T": np.nan,
+                "best_cluster_direction": "",
+            }
+        )
+        return base
+
+    best = min(cluster_info, key=lambda x: (x["p_value"], -x["mass"]))
+    T_obs = results["T_obs"]
+    mean_T = float(T_obs[best["mask"]].mean())
+
+    base.update(
+        {
+            "n_significant_clusters": len(cluster_info),
+            "best_cluster_p": best["p_value"],
+            "best_cluster_train_ms": (
+                f"{best['train_start_ms']:.0f}–{best['train_end_ms']:.0f}"
+            ),
+            "best_cluster_test_ms": (
+                f"{best['test_start_ms']:.0f}–{best['test_end_ms']:.0f}"
+            ),
+            "best_cluster_peak_T": best["peak_T"],
+            "best_cluster_direction": (
+                signed_direction_label(mean_T)
+                if run_mode == "contrast"
+                else "AUC > chance"
+            ),
+        }
+    )
+    return base
 
 
 # ============================================================
@@ -672,6 +936,7 @@ def run_vs_chance_for_analysis(
     comparison_name,
     duration,
     relevance,
+    analysis_part,
     subjects,
     subjects_root,
     group_data_dir,
@@ -686,6 +951,7 @@ def run_vs_chance_for_analysis(
         relevance=relevance,
         train_window=train_window,
         test_window=test_window,
+        analysis_part=analysis_part,
     )
 
     print()
@@ -712,7 +978,7 @@ def run_vs_chance_for_analysis(
         n_permutations=N_PERMUTATIONS,
         cluster_forming_alpha=CLUSTER_FORMING_ALPHA,
         random_state=RANDOM_STATE,
-        n_jobs=N_JOBS,
+        n_jobs=N_JOBS_PERMUTATIONS,
     )
 
     cluster_info = build_cluster_information(
@@ -722,7 +988,6 @@ def run_vs_chance_for_analysis(
         cluster_alpha=CLUSTER_ALPHA,
     )
 
-    # NPZ
     npz_path = group_data_dir / f"Q7_{analysis_name}_vs-chance_cluster.npz"
     save_cluster_npz(
         output_path=npz_path,
@@ -732,10 +997,12 @@ def run_vs_chance_for_analysis(
         X=X,
         cluster_info=cluster_info,
         analysis_name=analysis_name,
-        extra_meta={"mode": "vs_chance"},
+        extra_meta={
+            "mode": "vs_chance",
+            "analysis_part": analysis_part,
+        },
     )
 
-    # Plot
     mean_matrix = X.mean(axis=0)
     png_path = figures_dir / f"Q7_{analysis_name}_vs-chance_cluster.png"
     plot_tgm_with_clusters(
@@ -748,14 +1015,15 @@ def run_vs_chance_for_analysis(
         chance=chance,
     )
 
-    # Table
     table = build_cluster_table(
         results=results,
         cluster_info=cluster_info,
-        times_train=tt_train,
-        times_test=tt_test,
         analysis_name=analysis_name,
         run_mode="vs_chance",
+        comparison_name=comparison_name,
+        duration=duration,
+        relevance=relevance,
+        analysis_part=analysis_part,
         label_a="vs chance",
         label_b="",
     )
@@ -778,11 +1046,24 @@ def run_vs_chance_for_analysis(
     else:
         print("No significant clusters.")
 
-    return table
+    summary = build_analysis_summary(
+        results=results,
+        cluster_info=cluster_info,
+        run_mode="vs_chance",
+        analysis_name=analysis_name,
+        comparison_name=comparison_name,
+        duration=duration,
+        relevance=relevance,
+        analysis_part=analysis_part,
+        label_a="vs chance",
+        label_b="",
+    )
+
+    return table, summary
 
 
 # ============================================================
-# 11. RUN ONE PAIRED CONTRAST
+# 11. RUN ONE PAIRED CONTRAST (OFFSET-ALIGNED)
 # ============================================================
 
 
@@ -810,6 +1091,7 @@ def run_contrast(
         relevance=tt_a["relevance"],
         train_window=train_win_a,
         test_window=test_win_a,
+        analysis_part=tt_a["analysis_part"],
     )
     analysis_b = build_q7_analysis_name(
         comparison_name=comparison_name,
@@ -817,6 +1099,7 @@ def run_contrast(
         relevance=tt_b["relevance"],
         train_window=train_win_b,
         test_window=test_win_b,
+        analysis_part=tt_b["analysis_part"],
     )
 
     print()
@@ -846,7 +1129,6 @@ def run_contrast(
         print(f"Skipping B: {e}")
         return None
 
-    # Only keep subjects present in both
     common = sorted(set(subj_a) & set(subj_b))
     if len(common) < 2:
         print(f"Skipping {name}: fewer than 2 common subjects.")
@@ -858,20 +1140,55 @@ def run_contrast(
     X_a = X_a[idx_a]
     X_b = X_b[idx_b]
 
-    if X_a.shape != X_b.shape:
+    # --------------------------------------------------------
+    # Offset alignment (MUST happen before shape check):
+    # the three durations have different absolute time axes.
+    # After cropping to the post-offset window and re-aligning
+    # to 0 = offset, all durations share the same shape and
+    # the same offset-relative time axis.
+    # --------------------------------------------------------
+    try:
+        X_a, off_train_a, off_test_a = align_matrix_to_offset(
+            X_a,
+            tt_train_a,
+            tt_test_a,
+            tt_a["duration"],
+        )
+        X_b, off_train_b, off_test_b = align_matrix_to_offset(
+            X_b,
+            tt_train_b,
+            tt_test_b,
+            tt_b["duration"],
+        )
+    except ValueError as e:
+        print(f"Skipping {name}: offset alignment failed ({e}).")
+        return None
+
+    if X_a.shape[1:] != X_b.shape[1:]:
         print(
-            f"Skipping {name}: shape mismatch after intersection "
-            f"({X_a.shape} vs {X_b.shape})."
+            f"Skipping {name}: after offset alignment, matrix shapes "
+            f"differ ({X_a.shape[1:]} vs {X_b.shape[1:]})."
         )
         return None
 
-    if not np.allclose(tt_train_a, tt_train_b) or not np.allclose(
-        tt_test_a, tt_test_b
+    if (
+        not np.allclose(off_train_a, off_train_b)
+        or not np.allclose(off_test_a, off_test_b)
     ):
-        print(f"Skipping {name}: time axes differ between A and B.")
+        print(
+            f"Skipping {name}: offset-aligned time axes differ between A and B."
+        )
         return None
 
-    print(f"Common subjects: {len(common)}")
+    off_train = off_train_a
+    off_test = off_test_a
+
+    print(
+        f"Common subjects: {len(common)} | "
+        f"Offset-aligned window: "
+        f"[{off_train[0]*1000:.0f}, {off_train[-1]*1000:.0f}] ms, "
+        f"matrix {X_a.shape[1]} x {X_a.shape[2]}"
+    )
 
     results = cluster_test_paired(
         X_a=X_a,
@@ -879,26 +1196,31 @@ def run_contrast(
         n_permutations=N_PERMUTATIONS,
         cluster_forming_alpha=CLUSTER_FORMING_ALPHA,
         random_state=RANDOM_STATE,
-        n_jobs=N_JOBS,
+        n_jobs=N_JOBS_PERMUTATIONS,
     )
 
     cluster_info = build_cluster_information(
         results=results,
-        times_train=tt_train_a,
-        times_test=tt_test_a,
+        times_train=off_train,
+        times_test=off_test,
         cluster_alpha=CLUSTER_ALPHA,
     )
 
-    label_a = contrast.get("label_a", f"{tt_a['relevance']}_{tt_a['duration']}ms")
-    label_b = contrast.get("label_b", f"{tt_b['relevance']}_{tt_b['duration']}ms")
+    label_a = contrast.get(
+        "label_a",
+        f"{tt_a['relevance']}_{tt_a['duration']}ms",
+    )
+    label_b = contrast.get(
+        "label_b",
+        f"{tt_b['relevance']}_{tt_b['duration']}ms",
+    )
 
-    # NPZ
     npz_path = group_data_dir / f"Q7_{name}_contrast_cluster.npz"
     save_cluster_npz(
         output_path=npz_path,
         results=results,
-        times_train=tt_train_a,
-        times_test=tt_test_a,
+        times_train=off_train,
+        times_test=off_test,
         X=np.stack([X_a, X_b], axis=0),
         cluster_info=cluster_info,
         analysis_name=name,
@@ -906,34 +1228,41 @@ def run_contrast(
             "mode": "contrast",
             "analysis_a": analysis_a,
             "analysis_b": analysis_b,
+            "analysis_part_a": tt_a["analysis_part"],
+            "analysis_part_b": tt_b["analysis_part"],
             "label_a": label_a,
             "label_b": label_b,
+            "offset_aligned": True,
+            "offset_window_ms": POST_STIMULUS_TEST_MS,
         },
     )
 
-    # Plot
     mean_diff = (X_a - X_b).mean(axis=0)
     png_path = figures_dir / f"Q7_{name}_contrast_cluster.png"
     plot_tgm_with_clusters(
         matrix=mean_diff,
-        times_train=tt_train_a,
-        times_test=tt_test_a,
+        times_train=off_train,
+        times_test=off_test,
         cluster_info=cluster_info,
-        title=f"[contrast] {name} ({label_a} - {label_b})",
+        title=(
+            f"[contrast, offset-aligned] {name} "
+            f"({label_a} - {label_b})"
+        ),
         output_path=png_path,
         chance=0.0,
         vmin=-0.15,
         vmax=0.15,
     )
 
-    # Table
     table = build_cluster_table(
         results=results,
         cluster_info=cluster_info,
-        times_train=tt_train_a,
-        times_test=tt_test_a,
         analysis_name=name,
         run_mode="contrast",
+        comparison_name=comparison_name,
+        duration=tt_a["duration"],
+        relevance=tt_a["relevance"],
+        analysis_part=tt_a["analysis_part"],
         label_a=label_a,
         label_b=label_b,
     )
@@ -951,89 +1280,170 @@ def run_contrast(
                 f"train {row['train_start_ms']:.0f}–{row['train_end_ms']:.0f} ms | "
                 f"test {row['test_start_ms']:.0f}–{row['test_end_ms']:.0f} ms | "
                 f"peak T={row['peak_T']:.2f} | "
+                f"{row['signed_direction']} | "
                 f"p={row['p_value']:.4f}"
             )
     else:
         print("No significant clusters.")
 
-    return table
+    summary = build_analysis_summary(
+        results=results,
+        cluster_info=cluster_info,
+        run_mode="contrast",
+        analysis_name=name,
+        comparison_name=comparison_name,
+        duration=tt_a["duration"],
+        relevance=tt_a["relevance"],
+        analysis_part=tt_a["analysis_part"],
+        label_a=label_a,
+        label_b=label_b,
+    )
+
+    return table, summary
 
 
 # ============================================================
-# 12. MAIN
+# 12. WRAPPER FOR PARALLEL EXECUTION
 # ============================================================
 
+
+def _process_vs_chance(job):
+    """Wrapper for joblib: run one vs_chance analysis."""
+    return run_vs_chance_for_analysis(**job)
+
+
+def _process_contrast(job):
+    """Wrapper for joblib: run one contrast analysis."""
+    return run_contrast(**job)
+
+
+# ============================================================
+# 13. MAIN
+# ============================================================
 
 if __name__ == "__main__":
 
     # --------------------------------------------------------
-    # SUBJECTS (same list as the decoder)
+    # SUBJECT DISCOVERY (same as decoder)
     # --------------------------------------------------------
-    subjects = [
-        "CA102", "CA103", "CA104", "CA106", "CA107", "CA109",
-        "CA110", "CA111", "CA112", "CA113", "CA114", "CA116",
-        "CA118", "CA121", "CA123", "CA124", "CA125", "CA126",
-        "CA127", "CA128", "CA131", "CA132", "CA133", "CA134",
-        "CA136", "CA138", "CA139", "CA140", "CA142", "CA144",
-        "CA145", "CA146", "CA147", "CA148", "CA150", "CA151",
-        "CA152", "CA154", "CA158", "CA160", "CA163", "CA166",
-        "CA167", "CA169", "CA170", "CA172", "CA173", "CA174",
-        "CA176",
-        "CB001", "CB002", "CB003", "CB006", "CB008", "CB011",
-        "CB012", "CB013", "CB015", "CB016", "CB019", "CB020",
-        "CB022", "CB023", "CB024", "CB027", "CB028", "CB029",
-        "CB030", "CB031", "CB035", "CB036", "CB038", "CB039",
-        "CB040", "CB041", "CB042", "CB044", "CB045", "CB049",
-        "CB051", "CB056", "CB060", "CB061", "CB063", "CB065",
-        "CB069", "CB071", "CB072", "CB073", "CB074", "CB078",
-        "CB081", "CB084", "CB085", "CB999",
-    ]
+    outroot = Path(
+        "/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT"
+    )
+
+    subjects = sorted(
+        [
+            p.name
+            for p in outroot.iterdir()
+            if p.is_dir() and p.name.startswith(("CA", "CB"))
+        ]
+    )
+
+    if not subjects:
+        raise RuntimeError(f"No subjects found in {outroot}")
+
+    START_FROM = "CA102"
+    RUN_ONLY = None
+    # RUN_ONLY = ["CA102", "CA103"]
+    # START_FROM = "CB060"
+
+    if RUN_ONLY is not None:
+        subjects = [s for s in subjects if s in RUN_ONLY]
+
+    if START_FROM is not None:
+        if START_FROM not in subjects:
+            raise ValueError(f"{START_FROM} not in subject list.")
+        subjects = subjects[subjects.index(START_FROM):]
+
+    print("=" * 60)
+    print(f"Subjects to run ({len(subjects)}): {subjects}")
+    print("=" * 60)
 
     # --------------------------------------------------------
     # WHAT TO RUN
     # --------------------------------------------------------
-    #
-    # RUN_MODE = "vs_chance"  -> iterate comparisons x dur x rel
-    # RUN_MODE = "contrast"   -> use Q7_CONTRASTS
-    # --------------------------------------------------------
+    # Nota: a comparação é a que está a ser descodificada.
+    # Se um dia mudares no decoder, basta trocar aqui também.
+    COMPARISON = "faces_vs_objects"
 
-    # Se quiseres correr os dois, mete uma lista, ex.:
-    # RUN_MODES = ["vs_chance", "contrast"]
-    RUN_MODES = ["vs_chance"]
+    # ---- Q7a (efeito da duração, relevância colapsada -> part 1) ----
+    Q7A_DURATIONS = [500, 1000, 1500] #500, 1000, 1500
+    Q7A_CONTRAST_PAIRS = [(500, 1000), (500, 1500), (1000, 1500)] #(500, 1000), (500, 1500), (1000, 1500)
 
-    # --------------------------------------------------------
-    # vs_chance selection
-    # --------------------------------------------------------
-    VS_CHANCE_COMPARISONS = None        # None -> all library
-    VS_CHANCE_DURATIONS = [500]         # None -> all
-    VS_CHANCE_RELEVANCES = ["relevant", "irrelevant"]  # None -> all
+    # ---- Q7b (efeito da relevância -> part 2) ----
+    # Target EXCLUÍDO (poucos ensaios + confundimento motor)
+    Q7B_DURATIONS = [500, 1000, 1500] #500, 1000,
+    Q7B_RELEVANCES = ["relevant", "irrelevant"] # "relevant", 
 
-    # --------------------------------------------------------
-    # contrast selection
-    # --------------------------------------------------------
-    #
-    # Each contrast compares two TGM matrices (same comparison,
-    # different relevance or duration) using a paired test.
-    # --------------------------------------------------------
+    # ---- Lista de jobs vs_chance ----
+    VS_CHANCE_SPECS = []
 
-    Q7_CONTRASTS = [
-        {
-            "name": "faces_vs_objects_500ms_relevant_vs_irrelevant",
-            "comparison_name": "faces_vs_objects",
-            "params_a": {"duration": 500, "relevance": "relevant"},
-            "params_b": {"duration": 500, "relevance": "irrelevant"},
-            "label_a": "relevant",
-            "label_b": "irrelevant",
-        },
-        {
-            "name": "faces_vs_objects_relevant_500ms_vs_1500ms",
-            "comparison_name": "faces_vs_objects",
-            "params_a": {"duration": 500, "relevance": "relevant"},
-            "params_b": {"duration": 1500, "relevance": "relevant"},
-            "label_a": "500 ms",
-            "label_b": "1500 ms",
-        },
-    ]
+    # Q7a (part 1)
+    for d in Q7A_DURATIONS:
+        VS_CHANCE_SPECS.append(
+            {
+                "comparison_name": COMPARISON,
+                "duration": d,
+                "relevance": None,
+                "analysis_part": 1,
+            }
+        )
+
+    # Q7b (part 2) — 3 durações × 2 relevâncias
+    for d in Q7B_DURATIONS:
+        for rel in Q7B_RELEVANCES:
+            VS_CHANCE_SPECS.append(
+                {
+                    "comparison_name": COMPARISON,
+                    "duration": d,
+                    "relevance": rel,
+                    "analysis_part": 2,
+                }
+            )
+
+    # ---- Lista de contrastes ----
+    Q7_CONTRASTS = []
+
+    # Q7a: duração (part 1)
+    for d_short, d_long in Q7A_CONTRAST_PAIRS:
+        Q7_CONTRASTS.append(
+            {
+                "name": f"{COMPARISON}_{d_short}ms_vs_{d_long}ms",
+                "comparison_name": COMPARISON,
+                "params_a": {
+                    "duration": d_short,
+                    "relevance": None,
+                    "analysis_part": 1,
+                },
+                "params_b": {
+                    "duration": d_long,
+                    "relevance": None,
+                    "analysis_part": 1,
+                },
+                "label_a": f"{d_short} ms",
+                "label_b": f"{d_long} ms",
+            }
+        )
+
+    # Q7b: relevância (part 2) — um contraste por duração
+    for d in Q7B_DURATIONS:
+        Q7_CONTRASTS.append(
+            {
+                "name": f"{COMPARISON}_{d}ms_relevant_vs_irrelevant",
+                "comparison_name": COMPARISON,
+                "params_a": {
+                    "duration": d,
+                    "relevance": "relevant",
+                    "analysis_part": 2,
+                },
+                "params_b": {
+                    "duration": d,
+                    "relevance": "irrelevant",
+                    "analysis_part": 2,
+                },
+                "label_a": "relevant",
+                "label_b": "irrelevant",
+            }
+        )
 
     # --------------------------------------------------------
     # PATHS
@@ -1053,37 +1463,6 @@ if __name__ == "__main__":
     print(f"Table dir      : {table_dir}")
 
     # --------------------------------------------------------
-    # Resolve vs_chance selections
-    # --------------------------------------------------------
-
-    if VS_CHANCE_COMPARISONS is None:
-        selected_comparisons = list(CATEGORY_COMPARISONS)
-    else:
-        library = {c["name"]: c for c in CATEGORY_COMPARISONS}
-        selected_comparisons = []
-        for entry in VS_CHANCE_COMPARISONS:
-            if isinstance(entry, str):
-                if entry not in library:
-                    raise ValueError(
-                        f"Comparison '{entry}' not found. "
-                        f"Available: {sorted(library.keys())}"
-                    )
-                selected_comparisons.append(library[entry])
-            elif isinstance(entry, dict):
-                selected_comparisons.append(entry)
-            else:
-                raise ValueError(f"Invalid entry: {type(entry)}")
-
-    selected_durations = (
-        list(DURATIONS) if VS_CHANCE_DURATIONS is None else list(VS_CHANCE_DURATIONS)
-    )
-    selected_relevances = (
-        list(RELEVANCES)
-        if VS_CHANCE_RELEVANCES is None
-        else list(VS_CHANCE_RELEVANCES)
-    )
-
-    # --------------------------------------------------------
     # HEADER
     # --------------------------------------------------------
 
@@ -1095,63 +1474,102 @@ if __name__ == "__main__":
     print(f"Permutations  : {N_PERMUTATIONS}")
     print(f"Cluster alpha : {CLUSTER_ALPHA}")
     print(f"Subjects      : {len(subjects)}")
+    print(f"Comparison    : {COMPARISON}")
+    print(f"Parallelism   : {N_ANALYSES_IN_PARALLEL} analyses x "
+          f"{N_JOBS_PERMUTATIONS} permutations")
+    print()
+    print("vs_chance jobs (full matrices):")
+    for spec in VS_CHANCE_SPECS:
+        print(
+            f"  - part{spec['analysis_part']} | "
+            f"dur={spec['duration']}ms | "
+            f"rel={spec['relevance']}"
+        )
+    print("contrast jobs (offset-aligned to [0, "
+          f"{POST_STIMULUS_TEST_MS}] ms):")
+    for c in Q7_CONTRASTS:
+        print(
+            f"  - {c['name']}  "
+            f"(part{c['params_a']['analysis_part']} vs "
+            f"part{c['params_b']['analysis_part']})"
+        )
 
     master_tables = []
+    master_summaries = []
 
     # --------------------------------------------------------
-    # vs_chance
+    # Build job list
     # --------------------------------------------------------
 
+    vs_chance_jobs = []
     if "vs_chance" in RUN_MODES:
-
-        print()
-        print("#" * 70)
-        print("# VS CHANCE")
-        print("#" * 70)
-
-        for comp in selected_comparisons:
-            for duration in selected_durations:
-                for relevance in selected_relevances:
-
-                    table = run_vs_chance_for_analysis(
-                        comparison_name=comp["name"],
-                        duration=duration,
-                        relevance=relevance,
-                        subjects=subjects,
-                        subjects_root=subjects_root,
-                        group_data_dir=group_data_dir,
-                        figures_dir=figures_dir,
-                        table_dir=table_dir,
-                    )
-
-                    if table is not None and not table.empty:
-                        master_tables.append(table)
-
-    # --------------------------------------------------------
-    # contrast
-    # --------------------------------------------------------
-
-    if "contrast" in RUN_MODES:
-
-        print()
-        print("#" * 70)
-        print("# CONTRASTS")
-        print("#" * 70)
-
-        for contrast in Q7_CONTRASTS:
-            table = run_contrast(
-                contrast=contrast,
-                subjects=subjects,
-                subjects_root=subjects_root,
-                group_data_dir=group_data_dir,
-                figures_dir=figures_dir,
-                table_dir=table_dir,
+        for spec in VS_CHANCE_SPECS:
+            vs_chance_jobs.append(
+                {
+                    "comparison_name": spec["comparison_name"],
+                    "duration": spec["duration"],
+                    "relevance": spec["relevance"],
+                    "analysis_part": spec["analysis_part"],
+                    "subjects": subjects,
+                    "subjects_root": subjects_root,
+                    "group_data_dir": group_data_dir,
+                    "figures_dir": figures_dir,
+                    "table_dir": table_dir,
+                }
             )
-            if table is not None and not table.empty:
-                master_tables.append(table)
+
+    contrast_jobs = []
+    if "contrast" in RUN_MODES:
+        for contrast in Q7_CONTRASTS:
+            contrast_jobs.append(
+                {
+                    "contrast": contrast,
+                    "subjects": subjects,
+                    "subjects_root": subjects_root,
+                    "group_data_dir": group_data_dir,
+                    "figures_dir": figures_dir,
+                    "table_dir": table_dir,
+                }
+            )
+
+    total_jobs = len(vs_chance_jobs) + len(contrast_jobs)
+    print(f"Total analyses to run: {total_jobs}")
 
     # --------------------------------------------------------
-    # MASTER TABLE
+    # Run jobs (parallel across analyses if enabled)
+    # --------------------------------------------------------
+
+    all_jobs = (
+        [("vs_chance", j) for j in vs_chance_jobs]
+        + [("contrast", j) for j in contrast_jobs]
+    )
+
+    if N_ANALYSES_IN_PARALLEL > 1 and total_jobs > 1:
+        results = Parallel(n_jobs=N_ANALYSES_IN_PARALLEL, backend="loky")(
+            delayed(_process_vs_chance if kind == "vs_chance" else _process_contrast)(job)
+            for kind, job in all_jobs
+        )
+    else:
+        results = []
+        for kind, job in all_jobs:
+            if kind == "vs_chance":
+                results.append(_process_vs_chance(job))
+            else:
+                results.append(_process_contrast(job))
+
+    # Each entry of `results` is either None (analysis skipped)
+    # or a (table, summary) tuple.
+    for result in results:
+        if result is None:
+            continue
+        table, summary = result
+        if table is not None and not table.empty:
+            master_tables.append(table)
+        if summary is not None:
+            master_summaries.append(summary)
+
+    # --------------------------------------------------------
+    # MASTER CLUSTER TABLE
     # --------------------------------------------------------
 
     print()
@@ -1163,7 +1581,7 @@ if __name__ == "__main__":
         master_df = pd.concat(master_tables, ignore_index=True)
         master_path = table_dir / "ALL_Q7_clusters_table.csv"
         master_df.to_csv(master_path, index=False)
-        print(f"Master table saved to:\n{master_path}")
+        print(f"Master cluster table saved to:\n{master_path}")
         print()
         print(f"Total significant clusters: {len(master_df)}")
         print()
@@ -1174,11 +1592,440 @@ if __name__ == "__main__":
         master_df = pd.DataFrame()
         master_path = table_dir / "ALL_Q7_clusters_table.csv"
         master_df.to_csv(master_path, index=False)
-        print(f"Empty master table saved to:\n{master_path}")
+        print(f"Empty master cluster table saved to:\n{master_path}")
+
+    # --------------------------------------------------------
+    # MASTER ANALYSIS SUMMARY (one row per analysis)
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("BUILDING MASTER ANALYSIS SUMMARY")
+    print("=" * 70)
+
+    if master_summaries:
+        summary_df = pd.DataFrame(master_summaries)
+        summary_path = table_dir / "ALL_Q7_analyses_summary.csv"
+        summary_df.to_csv(summary_path, index=False)
+        print(f"Master analysis summary saved to:\n{summary_path}")
+        print()
+        print(f"Analyses reported: {len(summary_df)}")
+        print(
+            "Analyses with at least one significant cluster: "
+            f"{(summary_df['n_significant_clusters'] > 0).sum()}"
+        )
+    else:
+        print("No analyses to summarise.")
+        summary_df = pd.DataFrame()
+        summary_path = table_dir / "ALL_Q7_analyses_summary.csv"
+        summary_df.to_csv(summary_path, index=False)
+        print(f"Empty summary saved to:\n{summary_path}")
 
     print()
     print("=" * 70)
     print("Q7 significance analyses completed")
     print("=" * 70)
 
+# %%
+"""
+rebuild_q7_master_tables.py
+
+Reconstrói as master tables do Q7 a partir de TODOS os outputs
+por análise que já existem em disco:
+
+    ALL_Q7_clusters_table.csv    (1 linha por cluster significativo)
+    ALL_Q7_analyses_summary.csv  (1 linha por análise que correu,
+                                  incluindo análises com 0 clusters)
+
+Fontes usadas:
+  - group_data_files/Q7_*_cluster.npz            -> metadados da análise
+                                                    + lista de clusters
+  - group_tables/Q7_*_cluster_table.csv          -> linhas por cluster
+                                                    (incluindo signed_direction
+                                                    do melhor cluster)
+
+Não corre nenhuma estatística, não precisa de sujeitos, não depende
+de RUN_MODES. Simplesmente percorre o que existe e substitui as duas
+master tables com a união completa.
+"""
+
+from pathlib import Path
+import sys
+import re
+
+import numpy as np
+import pandas as pd
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from utils.paths import create_output_folders
+
+
+# ============================================================
+# CONFIG — igual ao script principal Q7
+# ============================================================
+
+OUTROOT = Path("/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT")
+
+# regex para desmontar analysis_name:
+#   part{ap}_{comparison}_duration_{dur}ms[_relevance_{rel}]_train_..._test_...
+ANALYSIS_NAME_RE = re.compile(
+    r"^part(?P<ap>\d+)_(?P<comparison>.+?)_duration_(?P<dur>\d+)ms"
+    r"(?:_relevance_(?P<rel>\w+))?"
+    r"_train_-?\d+_to_-?\d+_test_-?\d+_to_-?\d+$"
+)
+
+
+# ============================================================
+# Helpers
+# ============================================================
+
+def parse_analysis_name(aname: str):
+    """Devolve dict com analysis_part, comparison_name, duration, relevance."""
+    m = ANALYSIS_NAME_RE.match(aname)
+    if not m:
+        return None
+    return {
+        "analysis_part": int(m.group("ap")),
+        "comparison_name": m.group("comparison"),
+        "duration": int(m.group("dur")),
+        "relevance": m.group("rel") if m.group("rel") else None,
+    }
+
+
+def find_paths():
+    """Deriva group_data_dir e table_dir a partir do primeiro sujeito."""
+    subjects = sorted(
+        p.name
+        for p in OUTROOT.iterdir()
+        if p.is_dir() and p.name.startswith(("CA", "CB"))
+    )
+    if not subjects:
+        raise RuntimeError(f"Nenhum sujeito encontrado em {OUTROOT}")
+    out_paths = create_output_folders(subject=subjects[0])
+    return (
+        out_paths["group_data_files"],
+        out_paths["group_tables"],
+        subjects[0],
+    )
+
+
+def classify_npz(npz_path: Path):
+    if npz_path.name.endswith("_vs-chance_cluster.npz"):
+        return "vs_chance"
+    if npz_path.name.endswith("_contrast_cluster.npz"):
+        return "contrast"
+    return None
+
+
+def matching_csv_for_npz(npz_path: Path, table_dir: Path) -> Path:
+    """
+    group_data_files/Q7_xxx_cluster.npz
+    -> group_tables/Q7_xxx_cluster_table.csv
+    """
+    stem = npz_path.name.replace("_cluster.npz", "_cluster_table.csv")
+    return table_dir / stem
+
+
+def signed_dir_from_csv(csv_path: Path, cluster_id: int) -> str:
+    """Lê signed_direction de um cluster específico no CSV."""
+    if not csv_path.exists():
+        return ""
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception:
+        return ""
+    if df.empty or "cluster_id" not in df.columns:
+        return ""
+    hit = df[df["cluster_id"] == cluster_id]
+    if hit.empty:
+        return ""
+    return str(hit.iloc[0].get("signed_direction", ""))
+
+
+# ============================================================
+# Summary: uma linha por análise
+# ============================================================
+
+def build_summary_row_from_npz(npz_path: Path, table_dir: Path, mode: str):
+    csv_path = matching_csv_for_npz(npz_path, table_dir)
+
+    with np.load(npz_path, allow_pickle=True) as data:
+        analysis_name = str(data["analysis_name"])
+        n_subjects = (
+            int(data["n_subjects"]) if "n_subjects" in data.files else np.nan
+        )
+        tail = str(data["tail"]) if "tail" in data.files else ""
+
+        if mode == "vs_chance":
+            label_a = "vs chance"
+            label_b = ""
+            parsed = parse_analysis_name(analysis_name) or {}
+            comparison_name = parsed.get("comparison_name", "")
+            duration = parsed.get("duration", "")
+            relevance = parsed.get("relevance") or ""
+            analysis_part = (
+                int(data["analysis_part"])
+                if "analysis_part" in data.files
+                else ""
+            )
+        else:  # contrast
+            label_a = str(data["label_a"]) if "label_a" in data.files else ""
+            label_b = str(data["label_b"]) if "label_b" in data.files else ""
+            analysis_a = (
+                str(data["analysis_a"]) if "analysis_a" in data.files else ""
+            )
+            parsed = parse_analysis_name(analysis_a) or {}
+            comparison_name = parsed.get("comparison_name", "")
+            duration = parsed.get("duration", "")
+            relevance = parsed.get("relevance") or ""
+            analysis_part = (
+                int(data["analysis_part_a"])
+                if "analysis_part_a" in data.files
+                else ""
+            )
+
+        cluster_info = (
+            list(data["cluster_information"])
+            if "cluster_information" in data.files
+            else []
+        )
+
+    row = {
+        "run_mode": mode,
+        "comparison_name": comparison_name,
+        "duration_ms": duration,
+        "relevance": relevance,
+        "analysis_part": analysis_part,
+        "analysis_name": analysis_name,
+        "label_a": label_a,
+        "label_b": label_b,
+        "n_subjects": n_subjects,
+        "tail": tail,
+    }
+
+    if not cluster_info:
+        row.update({
+            "n_significant_clusters": 0,
+            "best_cluster_p": np.nan,
+            "best_cluster_train_ms": "",
+            "best_cluster_test_ms": "",
+            "best_cluster_peak_T": np.nan,
+            "best_cluster_direction": "",
+        })
+        return row
+
+    # Melhor cluster: menor p, empate resolvido por maior mass
+    best = min(cluster_info, key=lambda i: (float(i["p_value"]), -float(i["mass"])))
+    best_id = int(best["cluster_id"])
+
+    direction = (
+        signed_dir_from_csv(csv_path, best_id)
+        if mode == "contrast"
+        else "AUC > chance"
+    )
+
+    row.update({
+        "n_significant_clusters": len(cluster_info),
+        "best_cluster_p": float(best["p_value"]),
+        "best_cluster_train_ms": (
+            f"{float(best['train_start_ms']):.0f}–"
+            f"{float(best['train_end_ms']):.0f}"
+        ),
+        "best_cluster_test_ms": (
+            f"{float(best['test_start_ms']):.0f}–"
+            f"{float(best['test_end_ms']):.0f}"
+        ),
+        "best_cluster_peak_T": float(best["peak_T"]),
+        "best_cluster_direction": direction,
+    })
+    return row
+
+
+def build_summary_row_from_csv_only(csv_path: Path, mode: str):
+    """
+    Fallback: se por algum motivo o .npz desapareceu mas o CSV
+    com clusters ainda existe. Só funciona para CSVs com >=1 cluster.
+    """
+    try:
+        df = pd.read_csv(csv_path)
+    except Exception:
+        return None
+    if df.empty:
+        return None  # sem metadados disponíveis
+
+    first = df.iloc[0]
+    best = df.sort_values(
+        ["p_value", "mass"], ascending=[True, False]
+    ).iloc[0]
+
+    def _fmt(v):
+        return f"{float(v):.0f}"
+
+    return {
+        "run_mode": first["run_mode"],
+        "comparison_name": first["comparison_name"],
+        "duration_ms": first["duration_ms"],
+        "relevance": (
+            first["relevance"] if pd.notna(first["relevance"]) else ""
+        ),
+        "analysis_part": first["analysis_part"],
+        "analysis_name": first["analysis_name"],
+        "label_a": first["label_a"],
+        "label_b": first["label_b"],
+        "n_subjects": first["n_subjects"],
+        "tail": first["tail"],
+        "n_significant_clusters": len(df),
+        "best_cluster_p": float(best["p_value"]),
+        "best_cluster_train_ms": (
+            f"{_fmt(best['train_start_ms'])}–{_fmt(best['train_end_ms'])}"
+        ),
+        "best_cluster_test_ms": (
+            f"{_fmt(best['test_start_ms'])}–{_fmt(best['test_end_ms'])}"
+        ),
+        "best_cluster_peak_T": float(best["peak_T"]),
+        "best_cluster_direction": (
+            str(best.get("signed_direction", ""))
+            if mode == "contrast"
+            else "AUC > chance"
+        ),
+    }
+
+
+# ============================================================
+# Main
+# ============================================================
+
+def main():
+    group_data_dir, table_dir, example_subject = find_paths()
+
+    print("=" * 70)
+    print("REBUILD Q7 MASTER TABLES")
+    print("=" * 70)
+    print(f"Sujeito de referência : {example_subject}")
+    print(f"Group data dir        : {group_data_dir}")
+    print(f"Table dir             : {table_dir}")
+
+    npz_files = sorted(group_data_dir.glob("Q7_*_cluster.npz"))
+    csv_files = sorted(table_dir.glob("Q7_*_cluster_table.csv"))
+
+    print(f"\nFicheiros .npz         : {len(npz_files)}")
+    print(f"Ficheiros CSV (clusters): {len(csv_files)}")
+
+    if not npz_files and not csv_files:
+        print("\nNada para agregar. A abortar (master tables ficam intactas).")
+        return
+
+    # --------------------------------------------------------
+    # 1) Master clusters table = concat de todos os CSVs
+    # --------------------------------------------------------
+    print("\n" + "-" * 70)
+    print("A construir ALL_Q7_clusters_table.csv")
+    print("-" * 70)
+
+    cluster_frames = []
+    for csv_path in csv_files:
+        try:
+            df = pd.read_csv(csv_path)
+        except Exception as e:
+            print(f"  ! ignorado {csv_path.name}: {e}")
+            continue
+        if df.empty:
+            continue
+        cluster_frames.append(df)
+
+    master_clusters = (
+        pd.concat(cluster_frames, ignore_index=True)
+        if cluster_frames
+        else pd.DataFrame()
+    )
+
+    clusters_out = table_dir / "ALL_Q7_clusters_table.csv"
+    master_clusters.to_csv(clusters_out, index=False)
+    print(f"  -> {clusters_out}")
+    print(f"  linhas (clusters)   : {len(master_clusters)}")
+    if not master_clusters.empty:
+        print(f"  análises únicas     : {master_clusters['analysis_name'].nunique()}")
+        print("  por run_mode:")
+        for k, v in master_clusters.groupby("run_mode").size().items():
+            print(f"    {k:<10} {v}")
+
+    # --------------------------------------------------------
+    # 2) Master summary table = 1 linha por npz (+ fallback CSV)
+    # --------------------------------------------------------
+    print("\n" + "-" * 70)
+    print("A construir ALL_Q7_analyses_summary.csv")
+    print("-" * 70)
+
+    summary_rows = []
+    covered_analysis_names = set()
+    used_csv_fallback = []
+
+    for npz_path in npz_files:
+        mode = classify_npz(npz_path)
+        if mode is None:
+            print(f"  ! ignorado {npz_path.name} (modo desconhecido)")
+            continue
+        try:
+            row = build_summary_row_from_npz(npz_path, table_dir, mode)
+            summary_rows.append(row)
+            covered_analysis_names.add(row["analysis_name"])
+        except Exception as e:
+            print(f"  ! falhou a ler {npz_path.name}: {e}")
+
+    # Fallback: CSVs com clusters mas sem npz correspondente
+    for csv_path in csv_files:
+        if not csv_path.exists() or csv_path.stat().st_size == 0:
+            continue
+        try:
+            peek = pd.read_csv(csv_path, nrows=1)
+        except Exception:
+            continue
+        if peek.empty or "analysis_name" not in peek.columns:
+            continue
+        aname = str(peek.iloc[0]["analysis_name"])
+        if aname in covered_analysis_names:
+            continue
+        # descobrir o modo pelo nome do ficheiro
+        if csv_path.name.endswith("_vs-chance_cluster_table.csv"):
+            mode = "vs_chance"
+        elif csv_path.name.endswith("_contrast_cluster_table.csv"):
+            mode = "contrast"
+        else:
+            continue
+        row = build_summary_row_from_csv_only(csv_path, mode)
+        if row is not None:
+            summary_rows.append(row)
+            used_csv_fallback.append(csv_path.name)
+
+    master_summary = (
+        pd.DataFrame(summary_rows)
+        if summary_rows
+        else pd.DataFrame()
+    )
+
+    summary_out = table_dir / "ALL_Q7_analyses_summary.csv"
+    master_summary.to_csv(summary_out, index=False)
+    print(f"  -> {summary_out}")
+    print(f"  linhas (análises)   : {len(master_summary)}")
+    if not master_summary.empty:
+        n_sig = int((master_summary["n_significant_clusters"] > 0).sum())
+        print(
+            f"  com >=1 cluster sig.: {n_sig} / {len(master_summary)}"
+        )
+        print("  por run_mode:")
+        for k, v in master_summary.groupby("run_mode").size().items():
+            print(f"    {k:<10} {v}")
+    if used_csv_fallback:
+        print("\n  AVISO: linhas reconstruídas a partir de CSV "
+              "(npz em falta):")
+        for n in used_csv_fallback:
+            print(f"    - {n}")
+
+    print("\n" + "=" * 70)
+    print("Concluído.")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
 # %%

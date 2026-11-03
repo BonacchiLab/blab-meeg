@@ -1,0 +1,13 @@
+subject,phase,channel_type,n_total,n_kept,n_rejected,pct_rejected
+CA121,Phase1,eeg,1465,484,981,66.96
+CA121,Phase1,grad,1465,484,981,66.96
+CA121,Phase1,mag,1465,484,981,66.96
+CA121,Phase2,eeg,1465,245,1220,83.28
+CA121,Phase2,grad,1465,245,1220,83.28
+CA121,Phase2,mag,1465,245,1220,83.28
+CB050,Phase2,eeg,1472,575,897,60.94
+CB050,Phase2,grad,1472,575,897,60.94
+CB050,Phase2,mag,1472,575,897,60.94
+CB085,Phase2,eeg,1468,702,766,52.18
+CB085,Phase2,grad,1468,702,766,52.18
+CB085,Phase2,mag,1468,702,766,52.18

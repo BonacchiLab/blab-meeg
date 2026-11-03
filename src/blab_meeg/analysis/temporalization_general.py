@@ -1,31 +1,34 @@
 # %%
 # ============================================================
-# Q7 - Temporal generalization (onset -> offset)
+# Q7 - Temporal generalization (full window, train=test)
 # ============================================================
 #
-# Two modes:
+# Two modes for Q7_MODE:
 #
-#   1) "duration_relative"
-#        For each duration, train on the full stimulus period and
-#        test on the following 500 ms window:
-#           500 ms : train [0, 500]    test [500, 1000]
-#           1000 ms: train [0, 1000]   test [1000, 1500]
-#           1500 ms: train [0, 1500]   test [1500, 2000]
+#   1) "duration_relative"  (original)
+#        train on stimulus, test on the following 500 ms
 #
-#   2) "custom"
-#        User provides CUSTOM_TRAIN_WINDOW and CUSTOM_TEST_WINDOW.
-#        Duration (if any) is only used as a filter.
+#   2) "full_window"        (default here)
+#        train and test on the SAME window:
+#           -200 ms up to (duration + POST_STIMULUS_TEST_MS)
 #
-# Two output modes (TGM_MODE):
+# Two analyses "parts":
 #
-#   "curve"  -> train on mean features of the train window,
-#               test at each time point of the test window
-#               -> 1D AUC curve over the test window
+#   PART = 1 : only duration is used (relevance collapsed)
+#   PART = 2 : duration x relevance (uses Q6 conditions)
 #
-#   "matrix" -> train per time point of the train window,
-#               test per time point of the test window
-#               -> 2D AUC matrix
+# Parallelism:
+#   - Subjects are parallelized at the outer level
+#     (N_SUBJECTS_IN_PARALLEL workers).
+#   - Folds of the cross-validation are parallelized at the
+#     inner level (N_JOBS workers = number of CV folds).
+#   - Total cores used: N_SUBJECTS_IN_PARALLEL * N_JOBS.
 #
+# Memory optimizations (this version):
+#   - Explicit del of large arrays as soon as they are no longer needed
+#   - gc.collect() after each big free
+#   - Option to skip storing repetition_fold_scores (never used downstream)
+#   - Option to skip saving classifiers (not needed for the analysis)
 # ============================================================
 
 import os
@@ -63,6 +66,11 @@ from utils.paths import create_output_folders
 CLASSIFIER = "lda_shrinkage"
 
 N_SPLITS = 5
+
+# ------------------------------------------------------------
+# Parallelism
+# ------------------------------------------------------------
+N_SUBJECTS_IN_PARALLEL = 2
 N_JOBS = 5
 
 BALANCE_MODE = "tolerant"
@@ -73,37 +81,36 @@ BASE_RANDOM_STATE = 19
 METHOD = "grad"
 
 # ------------------------------------------------------------
+# ANALYSIS PART
+# ------------------------------------------------------------
+ANALYSIS_PART = 2
+
+# ------------------------------------------------------------
 # Q7 MODE
 # ------------------------------------------------------------
-# "duration_relative" -> automatic windows from duration
-# "custom"            -> user-defined windows
-# ------------------------------------------------------------
+Q7_MODE = "full_window"
 
-Q7_MODE = "duration_relative"
+PRE_STIMULUS_MS = -200
+POST_STIMULUS_TEST_MS = 500
 
-# Only used when Q7_MODE == "custom"
 CUSTOM_TRAIN_WINDOW = (0.0, 0.5)
 CUSTOM_TEST_WINDOW = (0.5, 1.0)
-
-# Only used in duration_relative mode
-POST_STIMULUS_TEST_MS = 500
 
 # ------------------------------------------------------------
 # TGM output mode
 # ------------------------------------------------------------
-# "curve"  -> 1D AUC curve over test window
-# "matrix" -> 2D AUC matrix (train times x test times)
-# ------------------------------------------------------------
-
-TGM_MODE = "curve"
+TGM_MODE = "matrix"
 
 # ------------------------------------------------------------
 # Caching / saving
 # ------------------------------------------------------------
 
-FORCE_RECOMPUTE = False          # if False, load cached .npz when available
-SAVE_FINAL_CLASSIFIER = True     # fit on all data and save with joblib
-SAVE_FOLD_CLASSIFIERS = False    # save one classifier per CV fold
+FORCE_RECOMPUTE = False
+SAVE_FINAL_CLASSIFIER = False
+SAVE_FOLD_CLASSIFIERS = False
+
+# Store per-fold scores across repetitions (large, rarely used downstream)
+STORE_REPETITION_FOLD_SCORES = False
 
 
 # ============================================================
@@ -115,8 +122,7 @@ ALL_CATEGORIES = ["faces", "objects", "fonts", "false_fonts"]
 DURATIONS = [500, 1000, 1500]
 RELEVANCES = ["target", "relevant", "irrelevant"]
 
-# Crop applied to phase2 epochs before running Q7
-PHASE2_CROP_TMIN = -0.1
+PHASE2_CROP_TMIN = -0.2
 PHASE2_CROP_TMAX = 2.0
 
 
@@ -370,18 +376,6 @@ def compute_tgm_curve(
     random_state=19,
     n_jobs=5,
 ):
-    """
-    Cross-decoding curve.
-
-    X_train : (n_trials, n_channels)         - mean features over train window
-    X_test  : (n_trials, n_channels, n_times) - data at each test time point
-
-    Returns
-    -------
-    scores      : (n_times,)
-    fold_scores : (n_splits, n_times)
-    fold_clfs   : list of fitted classifiers (one per fold)
-    """
     cv = StratifiedKFold(
         n_splits=n_splits, shuffle=True, random_state=random_state
     )
@@ -445,18 +439,6 @@ def compute_tgm_matrix(
     random_state=19,
     n_jobs=5,
 ):
-    """
-    Full TGM matrix.
-
-    X_train : (n_trials, n_channels, n_train_times)
-    X_test  : (n_trials, n_channels, n_test_times)
-
-    Returns
-    -------
-    matrix      : (n_train_times, n_test_times)
-    fold_matrices : (n_splits, n_train_times, n_test_times)
-    fold_clfs   : list (per fold) of lists (per train time) of fitted classifiers
-    """
     cv = StratifiedKFold(
         n_splits=n_splits, shuffle=True, random_state=random_state
     )
@@ -511,13 +493,11 @@ def temporal_generalization(
     base_random_state=19,
     tgm_mode="curve",
     n_jobs=5,
+    duration_ms=None,
 ):
 
     classifier = make_classifier(classifier_name)
 
-    # --------------------------------------------------------
-    # Initial balance check
-    # --------------------------------------------------------
     _, _, initial_info = balance_epochs(
         epochs=epochs,
         condition_a=condition_a,
@@ -571,11 +551,12 @@ def temporal_generalization(
             [epochs_a, epochs_b], verbose=False
         )
 
+        # Free individual condition epochs (already in combined)
+        del epochs_a, epochs_b
+        gc.collect()
+
         picks = get_picks(epochs_combined.info, method)
 
-        # ----------------------------------------------------
-        # Crop to train and test windows (MNE crop is inclusive)
-        # ----------------------------------------------------
         t_avail_min = epochs_combined.times[0]
         t_avail_max = epochs_combined.times[-1]
 
@@ -604,24 +585,27 @@ def temporal_generalization(
         times_train = epochs_train.times
         times_test = epochs_test.times
 
+        # Free MNE copies (we already have the numpy arrays)
+        del epochs_train, epochs_test, epochs_combined
+        gc.collect()
+
         if times_train_ref is None:
             times_train_ref = times_train
             times_test_ref = times_test
 
         y = np.concatenate(
             [
-                np.zeros(len(epochs_a), dtype=int),
-                np.ones(len(epochs_b), dtype=int),
+                np.zeros(X_train_full.shape[0] // 2, dtype=int),
+                np.ones(
+                    X_train_full.shape[0] - X_train_full.shape[0] // 2,
+                    dtype=int,
+                ),
             ]
         )
 
-        # ----------------------------------------------------
-        # Run TGM
-        # ----------------------------------------------------
         if tgm_mode == "curve":
 
-            # Average train features across train window
-            X_train = X_train_full.mean(axis=2)  # (n_trials, n_channels)
+            X_train = X_train_full.mean(axis=2)
 
             scores, fold_scores, fold_clfs = compute_tgm_curve(
                 X_train=X_train,
@@ -635,11 +619,12 @@ def temporal_generalization(
 
             last_fold_clfs = fold_clfs
 
-            # Fit final classifier on all data
             if SAVE_FINAL_CLASSIFIER:
                 final_clf = clone(classifier)
                 final_clf.fit(X_train, y)
                 last_final_clf = final_clf
+
+            del X_train
 
         elif tgm_mode == "matrix":
 
@@ -655,7 +640,6 @@ def temporal_generalization(
 
             last_fold_clfs = fold_clfs
 
-            # For matrix mode, save one final classifier per train time
             if SAVE_FINAL_CLASSIFIER:
                 final_clfs = []
                 for t_tr in range(X_train_full.shape[-1]):
@@ -667,13 +651,22 @@ def temporal_generalization(
         else:
             raise ValueError(f"Unknown tgm_mode: {tgm_mode}")
 
+        # Free the big arrays before next repetition
+        del X_train_full, X_test_full
+        gc.collect()
+
         repetition_scores.append(scores)
-        repetition_fold_scores.append(fold_scores)
+        if STORE_REPETITION_FOLD_SCORES:
+            repetition_fold_scores.append(fold_scores)
 
         print(f"Repetition {repetition + 1}/{n_repetitions} completed.")
 
     repetition_scores = np.asarray(repetition_scores)
-    repetition_fold_scores = np.asarray(repetition_fold_scores)
+
+    if STORE_REPETITION_FOLD_SCORES:
+        repetition_fold_scores = np.asarray(repetition_fold_scores)
+    else:
+        repetition_fold_scores = np.empty(0)
 
     mean_scores = np.mean(repetition_scores, axis=0)
     std_scores = np.std(repetition_scores, axis=0)
@@ -701,7 +694,12 @@ def temporal_generalization(
         "tgm_mode": tgm_mode,
         "train_window": train_window,
         "test_window": test_window,
+        "duration_ms": duration_ms,
     }
+
+    # Free the intermediate repetition array
+    del repetition_scores
+    gc.collect()
 
     return results, last_final_clf, last_fold_clfs
 
@@ -733,7 +731,6 @@ def plot_tgm_curve(results, out_paths, subject, title):
 
     plt.axhline(chance, linestyle="--", label="Chance")
 
-
     plt.axvline(
         results["test_window"][0] * 1000,
         linestyle=":",
@@ -762,6 +759,7 @@ def plot_tgm_matrix(results, out_paths, subject, title):
     times_train_ms = results["times_train"] * 1000
     times_test_ms = results["times_test"] * 1000
     chance = results["chance"]
+    duration_ms = results.get("duration_ms", None)
 
     fig, ax = plt.subplots(figsize=(9, 7))
 
@@ -780,8 +778,23 @@ def plot_tgm_matrix(results, out_paths, subject, title):
         vmax=chance + 0.15,
     )
 
-    ax.axhline(0, linestyle=":", color="gray", linewidth=1)
-    ax.axvline(0, linestyle=":", color="gray", linewidth=1)
+    markers = []
+    if times_train_ms[0] <= 0 <= times_train_ms[-1]:
+        markers.append((0, "onset"))
+    if duration_ms is not None:
+        if times_train_ms[0] <= duration_ms <= times_train_ms[-1]:
+            markers.append((duration_ms, "offset"))
+
+    for t_ms, label in markers:
+        ax.axhline(
+            t_ms, linestyle="-", color="black", linewidth=1.4, alpha=0.75
+        )
+        ax.axvline(
+            t_ms, linestyle="-", color="black", linewidth=1.4, alpha=0.75
+        )
+
+    ax.set_xlim(times_test_ms[0], times_test_ms[-1])
+    ax.set_ylim(times_train_ms[0], times_train_ms[-1])
 
     ax.set_xlabel("Test time (ms)")
     ax.set_ylabel("Train time (ms)")
@@ -814,9 +827,9 @@ def save_tgm_results(
     safe_name = (
         analysis_name.replace(" ", "_").replace("/", "_").replace("\\", "_")
     )
-    filename = f"{subject}_Q7_{safe_name}.npz"
+    filename = f"{subject}_Q7_{results['tgm_mode']}_{safe_name}.npz"
     output_path = out_paths["Data_Files"] / filename
-    
+
     times_train = results["times_train"]
     times_test = results["times_test"]
 
@@ -825,7 +838,6 @@ def save_tgm_results(
         "mean_scores": results["mean_scores"],
         "std_scores": results["std_scores"],
         "repetition_scores": results["repetition_scores"],
-        "repetition_fold_scores": results["repetition_fold_scores"],
         "condition_a": np.array(results["condition_a"], dtype=object),
         "condition_b": np.array(results["condition_b"], dtype=object),
         "n_repetitions": results["n_repetitions"],
@@ -842,7 +854,11 @@ def save_tgm_results(
         "tgm_mode": results["tgm_mode"],
         "train_window": np.array(results["train_window"]),
         "test_window": np.array(results["test_window"]),
+        "duration_ms": results.get("duration_ms", None),
     }
+
+    if STORE_REPETITION_FOLD_SCORES:
+        payload["repetition_fold_scores"] = results["repetition_fold_scores"]
 
     if times_train is not None:
         payload["times_train"] = times_train
@@ -856,6 +872,7 @@ def save_tgm_results(
 def get_classifier_dir(out_paths):
     return out_paths["Trained_Models"]
 
+
 def save_classifiers(
     subject,
     analysis_name,
@@ -864,12 +881,14 @@ def save_classifiers(
     out_paths,
 ):
 
+    if not SAVE_FINAL_CLASSIFIER and not SAVE_FOLD_CLASSIFIERS:
+        return
+
     clf_dir = get_classifier_dir(out_paths)
     safe_name = (
         analysis_name.replace(" ", "_").replace("/", "_").replace("\\", "_")
     )
 
-    # Final classifier
     if SAVE_FINAL_CLASSIFIER and final_clf is not None:
         if isinstance(final_clf, list):
             for t_idx, clf in enumerate(final_clf):
@@ -880,7 +899,6 @@ def save_classifiers(
             joblib_dump(final_clf, path)
         print(f"Final classifier(s) saved to:\n{clf_dir}")
 
-    # Fold classifiers
     if SAVE_FOLD_CLASSIFIERS and fold_clfs is not None:
         for fold_idx, item in enumerate(fold_clfs):
             if item is None:
@@ -919,7 +937,9 @@ def load_phase2_epochs(subject, out_paths, method):
             "Phase 2 metadata does not contain a 'duration' column."
         )
 
-    # Normalize duration to integers (ms)
+    # --------------------------------------------------------
+    # Normalize duration to integer ms
+    # --------------------------------------------------------
     duration_series = (
         epochs.metadata["duration"].astype(str).str.extract(r"(\d+)")[0]
     )
@@ -937,28 +957,49 @@ def load_phase2_epochs(subject, out_paths, method):
         duration_series[valid_mask].astype(int).to_numpy()
     )
 
-    # Clear baseline before crop (baseline already applied)
+    # --------------------------------------------------------
+    # Drop trials with missing duration OR relevance
+    # (both are needed downstream)
+    # --------------------------------------------------------
+    dur_notna = epochs.metadata["duration"].notna()
+    rel_notna = epochs.metadata["relevance"].notna()
+    keep_mask = dur_notna & rel_notna
+
+    if not keep_mask.all():
+        n_dropped = int((~keep_mask).sum())
+        print(
+            f"Dropping {n_dropped} trials with missing duration "
+            f"or relevance out of {len(epochs)}"
+        )
+        epochs = epochs[keep_mask.to_numpy()].copy()
+
+    # --------------------------------------------------------
+    # Crop and final info
+    # --------------------------------------------------------
     epochs.baseline = None
 
-    # Crop phase2 epochs
     epochs = epochs.copy().crop(
         tmin=PHASE2_CROP_TMIN,
         tmax=PHASE2_CROP_TMAX,
     )
 
     print(f"Phase 2 epochs: {len(epochs)} trials")
+
+    unique_dur = epochs.metadata["duration"].dropna().unique()
     print(
         "Unique durations (ms):",
-        sorted(epochs.metadata["duration"].unique()),
+        sorted(unique_dur.tolist()),
     )
+
+    unique_rel = epochs.metadata["relevance"].dropna().unique()
     print(
         "Unique relevance levels:",
-        sorted(epochs.metadata["relevance"].unique()),
+        sorted(unique_rel.tolist()),
     )
+
     print(f"Time window: {epochs.times[0]:.3f} to {epochs.times[-1]:.3f} s")
 
     return epochs
-
 
 # ============================================================
 # 13. BUILD Q7 ANALYSES
@@ -970,29 +1011,44 @@ def build_q7_analyses(
     durations,
     relevances,
     q7_mode,
+    analysis_part,
+    pre_stimulus_ms=-200,
+    post_stimulus_test_ms=500,
     custom_train_window=None,
     custom_test_window=None,
-    post_stimulus_test_ms=500,
 ):
 
     analyses = []
 
+    use_relevance = analysis_part == 2
+
     for comp in comparisons:
         for duration in durations:
-            for relevance in relevances:
+
+            relevance_iter = relevances if use_relevance else [None]
+
+            for relevance in relevance_iter:
 
                 cond_a = add_filter(comp["condition_a"], "duration", duration)
-                cond_a = add_filter(cond_a, "relevance", relevance)
-
                 cond_b = add_filter(comp["condition_b"], "duration", duration)
-                cond_b = add_filter(cond_b, "relevance", relevance)
 
-                if q7_mode == "duration_relative":
+                if use_relevance:
+                    cond_a = add_filter(cond_a, "relevance", relevance)
+                    cond_b = add_filter(cond_b, "relevance", relevance)
+
+                if q7_mode == "full_window":
+                    start_s = pre_stimulus_ms / 1000.0
+                    end_s = (duration + post_stimulus_test_ms) / 1000.0
+                    train_window = (start_s, end_s)
+                    test_window = (start_s, end_s)
+
+                elif q7_mode == "duration_relative":
                     train_window = (0.0, duration / 1000.0)
                     test_window = (
                         duration / 1000.0,
                         duration / 1000.0 + post_stimulus_test_ms / 1000.0,
                     )
+
                 elif q7_mode == "custom":
                     if custom_train_window is None or custom_test_window is None:
                         raise ValueError(
@@ -1001,13 +1057,20 @@ def build_q7_analyses(
                         )
                     train_window = tuple(custom_train_window)
                     test_window = tuple(custom_test_window)
+
                 else:
                     raise ValueError(f"Unknown q7_mode: {q7_mode}")
 
-                name = (
+                base = (
+                    f"part{analysis_part}_"
                     f"{comp['name']}"
                     f"_duration_{duration}ms"
-                    f"_relevance_{relevance}"
+                )
+                if use_relevance:
+                    base += f"_relevance_{relevance}"
+
+                name = (
+                    f"{base}"
                     f"_train_{int(train_window[0] * 1000)}"
                     f"_to_{int(train_window[1] * 1000)}"
                     f"_test_{int(test_window[0] * 1000)}"
@@ -1021,6 +1084,7 @@ def build_q7_analyses(
                         "condition_b": cond_b,
                         "train_window": train_window,
                         "test_window": test_window,
+                        "duration_ms": duration,
                     }
                 )
 
@@ -1049,19 +1113,33 @@ def run_single_analysis(
     safe_cache_name = (
         cache_name.replace(" ", "_").replace("/", "_").replace("\\", "_")
     )
-    
-    cache_path = out_paths["Data_Files"] / f"{subject}_Q7_{safe_cache_name}.npz"
 
-    # --------------------------------------------------------
-    # Cache hit
-    # --------------------------------------------------------
+    cache_path = (
+        out_paths["Data_Files"]
+        / f"{subject}_Q7_{TGM_MODE}_{safe_cache_name}.npz"
+    )
+
     if cache_path.exists() and not FORCE_RECOMPUTE:
         print(f"Loading cached results from:\n{cache_path}")
-        return np.load(cache_path, allow_pickle=True)
+        results = np.load(cache_path, allow_pickle=True)
 
-    # --------------------------------------------------------
-    # Run TGM
-    # --------------------------------------------------------
+        title = f"Q7_{analysis['name']}"
+        if results["tgm_mode"] == "curve":
+            plot_tgm_curve(
+                results=results,
+                out_paths=out_paths,
+                subject=subject,
+                title=title,
+            )
+        else:
+            plot_tgm_matrix(
+                results=results,
+                out_paths=out_paths,
+                subject=subject,
+                title=title,
+            )
+        return results
+
     results, final_clf, fold_clfs = temporal_generalization(
         epochs=epochs,
         condition_a=analysis["condition_a"],
@@ -1077,6 +1155,7 @@ def run_single_analysis(
         base_random_state=BASE_RANDOM_STATE,
         tgm_mode=TGM_MODE,
         n_jobs=N_JOBS,
+        duration_ms=analysis.get("duration_ms", None),
     )
 
     save_tgm_results(
@@ -1086,9 +1165,6 @@ def run_single_analysis(
         out_paths=out_paths,
     )
 
-    # --------------------------------------------------------
-    # Plot
-    # --------------------------------------------------------
     title = f"Q7_{analysis['name']}"
     if TGM_MODE == "curve":
         plot_tgm_curve(
@@ -1105,9 +1181,6 @@ def run_single_analysis(
             title=title,
         )
 
-    # --------------------------------------------------------
-    # Save classifiers
-    # --------------------------------------------------------
     save_classifiers(
         subject=subject,
         analysis_name=analysis["name"],
@@ -1122,7 +1195,6 @@ def run_single_analysis(
 # ============================================================
 # 15. MAIN
 # ============================================================
-
 
 if __name__ == "__main__":
 
@@ -1141,11 +1213,8 @@ if __name__ == "__main__":
     if not subjects:
         raise RuntimeError(f"No subjects found in {outroot}")
 
-    # --------------------------------------------------------
-    # Subject selection
-    # --------------------------------------------------------
-    START_FROM = None       # e.g. "CB060" to resume
-    RUN_ONLY = None         # e.g. ["CA102", "CA103"]
+    START_FROM = "CB081"
+    RUN_ONLY = None
 
     if RUN_ONLY is not None:
         subjects = [s for s in subjects if s in RUN_ONLY]
@@ -1159,27 +1228,10 @@ if __name__ == "__main__":
     print(f"Subjects to run ({len(subjects)}): {subjects}")
     print("=" * 60)
 
-    # --------------------------------------------------------
-    # Comparisons / durations / relevances selection
-    # --------------------------------------------------------
-    #
-    # All three accept:
-    #   - None  -> use the full library
-    #   - list  -> filter
-    #
-    # Example:
-    #   COMPARISONS_TO_RUN = ["faces_vs_objects"]
-    #   DURATIONS_TO_RUN   = [500]
-    #   RELEVANCES_TO_RUN  = ["relevant", "irrelevant"]
-    # --------------------------------------------------------
-    
-    COMPARISONS_TO_RUN = ["faces_vs_objects"]
-    DURATIONS_TO_RUN   = [500]
-    RELEVANCES_TO_RUN  = ["relevant", "irrelevant"]
+    COMPARISONS_TO_RUN = ["fonts_vs_false_fonts"]
+    DURATIONS_TO_RUN = None
+    RELEVANCES_TO_RUN = ["relevant", "irrelevant"] 
 
-    # --------------------------------------------------------
-    # Resolve comparisons
-    # --------------------------------------------------------
     if COMPARISONS_TO_RUN is None:
         selected_comparisons = list(CATEGORY_COMPARISONS)
     else:
@@ -1211,58 +1263,63 @@ if __name__ == "__main__":
     print("=" * 60)
     print("Q7 configuration")
     print("=" * 60)
+    print(f"ANALYSIS_PART   : {ANALYSIS_PART}")
     print(f"Q7_MODE         : {Q7_MODE}")
     print(f"TGM_MODE        : {TGM_MODE}")
+    print(f"PRE_STIMULUS_MS : {PRE_STIMULUS_MS}")
+    print(f"POST_STIM_MS    : {POST_STIMULUS_TEST_MS}")
     print(f"Comparisons     : {[c['name'] for c in selected_comparisons]}")
     print(f"Durations       : {selected_durations}")
-    print(f"Relevances      : {selected_relevances}")
-    if Q7_MODE == "custom":
-        print(f"Custom train win: {CUSTOM_TRAIN_WINDOW}")
-        print(f"Custom test win : {CUSTOM_TEST_WINDOW}")
-
-    # --------------------------------------------------------
-    # Loop over subjects
-    # --------------------------------------------------------
-    for subject in subjects:
+    if ANALYSIS_PART == 2:
+        print(f"Relevances      : {selected_relevances}")
+    else:
+        print(f"Relevances      : collapsed")
+    print()
+    print(f"Parallelism     : {N_SUBJECTS_IN_PARALLEL} subjects x "
+          f"{N_JOBS} folds = {N_SUBJECTS_IN_PARALLEL * N_JOBS} cores")
 
 
-        method = METHOD
+    def process_one_subject(
+        subject,
+        method,
+        selected_comparisons,
+        selected_durations,
+        selected_relevances,
+    ):
+        print()
+        print("#" * 70)
+        print(f"# SUBJECT {subject}")
+        print("#" * 70)
 
         out_paths = create_output_folders(subject=subject)
-        # Todas as pastas (Data_Files, Plots, Trained_Models) já são criadas
-        # pelo create_output_folders.
 
-        # ----------------------------------------------------
-        # Load epochs once per subject
-        # ----------------------------------------------------
         epochs = load_phase2_epochs(
             subject=subject,
             out_paths=out_paths,
             method=method,
         )
 
-        # ----------------------------------------------------
-        # Build analyses
-        # ----------------------------------------------------
         analyses = build_q7_analyses(
             comparisons=selected_comparisons,
             durations=selected_durations,
             relevances=selected_relevances,
             q7_mode=Q7_MODE,
+            analysis_part=ANALYSIS_PART,
+            pre_stimulus_ms=PRE_STIMULUS_MS,
+            post_stimulus_test_ms=POST_STIMULUS_TEST_MS,
             custom_train_window=CUSTOM_TRAIN_WINDOW,
             custom_test_window=CUSTOM_TEST_WINDOW,
-            post_stimulus_test_ms=POST_STIMULUS_TEST_MS,
         )
 
         print()
         print("=" * 60)
-        print(f"Running {len(analyses)} Q7 analyses")
+        print(f"[{subject}] Running {len(analyses)} Q7 analyses")
         print("=" * 60)
 
         for i, analysis in enumerate(analyses):
             print()
             print("=" * 60)
-            print(f"Analysis {i + 1}/{len(analyses)}")
+            print(f"[{subject}] Analysis {i + 1}/{len(analyses)}")
             print(analysis["name"])
             print("=" * 60)
 
@@ -1274,8 +1331,34 @@ if __name__ == "__main__":
                 method=method,
             )
 
+            # Free memory after each analysis
+            gc.collect()
+
         del epochs
         gc.collect()
+
+        return subject
+
+
+    print()
+    print("=" * 70)
+    print(
+        f"Running {len(subjects)} subjects "
+        f"with {N_SUBJECTS_IN_PARALLEL} parallel workers "
+        f"({N_JOBS} folds each)"
+    )
+    print("=" * 70)
+
+    Parallel(n_jobs=N_SUBJECTS_IN_PARALLEL, backend="loky")(
+        delayed(process_one_subject)(
+            s,
+            METHOD,
+            selected_comparisons,
+            selected_durations,
+            selected_relevances,
+        )
+        for s in subjects
+    )
 
     print()
     print("=" * 60)

@@ -1221,7 +1221,7 @@ if __name__ == "__main__":
     # --------------------------------------------------------
     # RETOMAR A PARTIR DE UM SUBJECT
     # --------------------------------------------------------
-    START_FROM = "CA103"     # None para correr todos
+    START_FROM = "CB035"     # None para correr todos
     RUN_ONLY   =  None
 
     """

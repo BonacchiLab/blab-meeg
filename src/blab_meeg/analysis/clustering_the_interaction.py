@@ -2,6 +2,9 @@
 # ============================================================
 # Q6 — Cluster-based repeated-measures ANOVA
 # Interaction between duration and relevance
+# + Pairwise post-hoc t-tests (FDR per cluster)
+# + Per-subject mean AUC tables
+# + Visual highlights
 # ============================================================
 #
 # For each category comparison (e.g. faces_vs_objects) we build a
@@ -17,16 +20,20 @@
 #   - mne.stats.spatio_temporal_cluster_test
 #       with a custom stat_fun that returns the interaction F values
 #
-# Subjects missing any of the 9 conditions are silently dropped
-# (with a printed warning).
+# For each significant cluster, we then run pairwise paired t-tests
+# between all 9 conditions using the mean AUC within the cluster
+# window, and correct the p-values with Benjamini-Hochberg FDR
+# (separately within each cluster).
 # ============================================================
 
 import sys
 from pathlib import Path
+from itertools import combinations
 
 import numpy as np
 import matplotlib.pyplot as plt
 import pandas as pd
+from scipy import stats
 
 from mne.stats import (
     spatio_temporal_cluster_test,
@@ -43,19 +50,22 @@ from utils.paths import create_output_folders
 # 1. USER SETTINGS
 # ============================================================
 
-N_PERMUTATIONS = 1000          # start low; increase later
+N_PERMUTATIONS = 50000
 CLUSTER_FORMING_ALPHA = 0.05
 CLUSTER_ALPHA = 0.05
 RANDOM_STATE = 19
-N_JOBS = 5                     # use -1 for all CPUs
+N_JOBS = 5
 
 # ANOVA design
-FACTOR_LEVELS = [3, 3]         # 3 durations x 3 relevance levels
-EFFECTS = "A:B"                # interaction
+FACTOR_LEVELS = [3, 3]
+EFFECTS = "A:B"
+
+# Post-hoc
+POSTHOC_ALPHA = 0.05
 
 
 # ============================================================
-# 2. CATEGORY COMPARISONS (same as decoder)
+# 2. CATEGORY COMPARISONS
 # ============================================================
 
 ALL_CATEGORIES = ["faces", "objects", "fonts", "false_fonts"]
@@ -100,15 +110,11 @@ CATEGORY_COMPARISONS = [
 
 
 # ============================================================
-# 3. CONDITION ORDER FOR THE 3x3 DESIGN
-# ============================================================
-#
-# Duration is factor A (varies slowly),
-# relevance is factor B (varies quickly).
+# 3. CONDITION ORDER
 # ============================================================
 
 CONDITION_ORDER = [(d, r) for d in DURATIONS for r in RELEVANCES]
-N_CONDITIONS = len(CONDITION_ORDER)  # = 9
+N_CONDITIONS = len(CONDITION_ORDER)
 
 
 def build_analysis_name(comparison_name, duration, relevance):
@@ -136,10 +142,6 @@ def get_subject_decoding_folder(subjects_root, subject):
 
 
 def load_subject_condition(subjects_root, subject, question, analysis_name):
-    """
-    Load one subject's curve for one condition.
-    Returns (times, mean_scores, chance) or None if the file is missing.
-    """
     folder = get_subject_decoding_folder(subjects_root, subject)
     path = folder / build_filename(subject, question, analysis_name)
 
@@ -156,7 +158,7 @@ def load_subject_condition(subjects_root, subject, question, analysis_name):
 
 
 # ============================================================
-# 5. BUILD THE (n_subjects, 9, n_times) ARRAY
+# 5. BUILD (n_subjects, 9, n_times) ARRAY
 # ============================================================
 
 
@@ -166,19 +168,6 @@ def build_group_interaction_array(
     comparison_name,
     question="Q6",
 ):
-    """
-    Build the (n_subjects, 9, n_times) array for the 3x3 ANOVA.
-
-    Subjects with any missing condition are dropped.
-
-    Returns
-    -------
-    X : np.ndarray, shape (n_subjects_kept, 9, n_times)
-    times : np.ndarray, shape (n_times,)
-    chance : float
-    kept_subjects : list of str
-    dropped_subjects : list of (subject, [missing_analysis_names])
-    """
 
     times_ref = None
     chance_ref = None
@@ -214,16 +203,10 @@ def build_group_interaction_array(
                 cond_scores.append(s)
                 cond_chances.append(c)
 
-        # ----------------------------------------------------
-        # Drop subject if any condition is missing
-        # ----------------------------------------------------
         if missing:
             dropped_subjects.append((subject, missing))
             continue
 
-        # ----------------------------------------------------
-        # Time axis consistency
-        # ----------------------------------------------------
         for t in cond_times:
             if t.shape != cond_times[0].shape or not np.allclose(t, cond_times[0]):
                 raise ValueError(
@@ -241,7 +224,7 @@ def build_group_interaction_array(
                     f"Time axis mismatch across subjects (subject {subject})."
                 )
 
-        X_list.append(np.stack(cond_scores, axis=0))  # (9, n_times)
+        X_list.append(np.stack(cond_scores, axis=0))
         kept_subjects.append(subject)
 
     if not X_list:
@@ -249,36 +232,27 @@ def build_group_interaction_array(
             f"No subjects with all 9 conditions for comparison '{comparison_name}'."
         )
 
-    X = np.stack(X_list, axis=0)  # (n_subjects, 9, n_times)
+    X = np.stack(X_list, axis=0)
 
     return X, times_ref, chance_ref, kept_subjects, dropped_subjects
 
 
 # ============================================================
-# 6. STAT FUNCTION (F-VALUES OF THE A:B INTERACTION)
+# 6. STAT FUNCTION
 # ============================================================
 
 
 def make_stat_fun():
-    """
-    Return a stat_fun compatible with mne.stats.spatio_temporal_cluster_test.
-
-    The stat_fun receives *args* as a tuple of 9 arrays, each with shape
-    (n_subjects, n_times). It stacks them into a (n_subjects, 9, n_times)
-    array and returns the F-values of the duration x relevance interaction.
-    """
-
     def stat_fun(*args):
-        # args: tuple of 9 arrays (n_subjects, n_times)
-        data = np.array(args)               # (9, n_subjects, n_times)
-        data = np.swapaxes(data, 0, 1)      # (n_subjects, 9, n_times)
+        data = np.array(args)
+        data = np.swapaxes(data, 0, 1)
 
         f_vals = f_mway_rm(
             data,
             factor_levels=FACTOR_LEVELS,
             effects=EFFECTS,
             return_pvals=False,
-        )[0]                                # (n_times,)
+        )[0]
 
         return f_vals
 
@@ -286,9 +260,6 @@ def make_stat_fun():
 
 
 def compute_f_threshold(n_subjects):
-    """
-    Cluster-forming F threshold for the A:B interaction.
-    """
     return float(
         f_threshold_mway_rm(
             n_subjects,
@@ -300,7 +271,7 @@ def compute_f_threshold(n_subjects):
 
 
 # ============================================================
-# 7. RUN THE CLUSTER TEST
+# 7. CLUSTER TEST
 # ============================================================
 
 
@@ -310,14 +281,9 @@ def run_interaction_cluster_test(
     chance,
     comparison_name,
 ):
-    """
-    Run the cluster-based repeated-measures ANOVA for one comparison.
-    """
 
     n_subjects = X.shape[0]
 
-    # Build list of 9 arrays, one per condition.
-    # Each array has shape (n_subjects, n_times).
     X_list = [X[:, i, :] for i in range(N_CONDITIONS)]
 
     threshold = compute_f_threshold(n_subjects)
@@ -343,9 +309,9 @@ def run_interaction_cluster_test(
         X_list,
         threshold=threshold,
         n_permutations=N_PERMUTATIONS,
-        tail=1,                 # F is one-sided
+        tail=1,
         stat_fun=stat_fun,
-        adjacency=None,         # temporal clustering only
+        adjacency=None,
         n_jobs=N_JOBS,
         seed=RANDOM_STATE,
         verbose=True,
@@ -365,16 +331,11 @@ def run_interaction_cluster_test(
 
 
 # ============================================================
-# 8. CLUSTER BOUNDS HELPER
+# 8. CLUSTER BOUNDS
 # ============================================================
 
 
 def extract_cluster_bounds(cluster):
-    """
-    Extract (start_index, end_index) inclusive from a cluster object,
-    handling different MNE formats / dimensions.
-    """
-    # If it's a tuple, take the last element (temporal indices)
     while isinstance(cluster, tuple):
         if len(cluster) == 2 and np.isscalar(cluster[0]):
             return int(cluster[0]), int(cluster[1])
@@ -385,7 +346,7 @@ def extract_cluster_bounds(cluster):
 
 
 # ============================================================
-# 9. PLOT
+# 9. PLOT (F + curves per duration)
 # ============================================================
 
 
@@ -396,10 +357,6 @@ def plot_interaction_results(
     comparison_name,
     output_path=None,
 ):
-    """
-    Plot the F-value time course (top) and the 3 relevance curves
-    for each duration (bottom rows).
-    """
 
     F_obs = results["F_obs"]
     threshold = results["threshold"]
@@ -419,9 +376,6 @@ def plot_interaction_results(
         gridspec_kw={"height_ratios": [1.4] + [1] * n_dur},
     )
 
-    # --------------------------------------------------------
-    # Top: F-value
-    # --------------------------------------------------------
     ax = axes[0]
 
     ax.plot(times_ms, F_obs, color="black", linewidth=1.8, label="F (A:B)")
@@ -464,9 +418,6 @@ def plot_interaction_results(
     ax.legend(loc="upper right")
     ax.grid(alpha=0.15)
 
-    # --------------------------------------------------------
-    # Bottom rows: one per duration
-    # --------------------------------------------------------
     colors = {
         "target": "tab:red",
         "relevant": "tab:orange",
@@ -554,12 +505,21 @@ def save_results(
         results["cluster_p_values"],
     ):
         start, end = extract_cluster_bounds(cluster)
+
+        F_in_cluster = results["F_obs"][start : end + 1]
+        peak_local = int(np.argmax(F_in_cluster))
+        peak_idx = start + peak_local
+
         clusters_out.append(
             {
                 "start_index": start,
                 "end_index": end,
                 "start_time": float(times[start]),
                 "end_time": float(times[end]),
+                "peak_time": float(times[peak_idx]),
+                "peak_F": float(results["F_obs"][peak_idx]),
+                "mass": float(F_in_cluster.sum()),
+                "mean_F": float(F_in_cluster.mean()),
                 "p_value": float(p_val),
             }
         )
@@ -603,19 +563,356 @@ def build_cluster_table(results, times, comparison_name):
         rows.append(
             {
                 "question": "Q6",
-                "comparison": comparison_name,
+                "analysis_name": comparison_name,
+                "level": "group",
+                "subject": "",
                 "cluster_id": i,
                 "start_ms": times[start] * 1000,
                 "end_ms": times[end] * 1000,
                 "duration_ms": (times[end] - times[start]) * 1000,
-                "peak_F": float(results["F_obs"][peak_idx]),
                 "peak_time_ms": times[peak_idx] * 1000,
+                "peak_F": float(results["F_obs"][peak_idx]),
+                "mass": float(F_in_cluster.sum()),
+                "mean_F": float(F_in_cluster.mean()),
                 "p_value": float(p_val),
                 "n_subjects": results["n_subjects"],
+                "threshold": results["threshold"],
             }
         )
 
     return pd.DataFrame(rows)
+
+
+# ============================================================
+# 10b. POST-HOC PAIRWISE T-TESTS
+# ============================================================
+
+
+def benjamini_hochberg(p_values):
+    """
+    Benjamini-Hochberg FDR correction.
+    Returns adjusted p-values in the same order as the input.
+    """
+    p = np.asarray(p_values, dtype=float)
+    n = len(p)
+    order = np.argsort(p)
+    ranked = p[order]
+    adjusted = ranked * n / (np.arange(n) + 1)
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+    adjusted = np.clip(adjusted, 0.0, 1.0)
+    result = np.empty(n)
+    result[order] = adjusted
+    return result
+
+
+def condition_label(duration, relevance):
+    return f"dur{duration}_{relevance}"
+
+
+def run_pairwise_posthoc_for_cluster(
+    X,
+    times,
+    start_idx,
+    end_idx,
+    comparison_name,
+    cluster_id,
+    alpha=POSTHOC_ALPHA,
+):
+    """
+    Pairwise paired t-tests between all 9 conditions using the
+    mean AUC within the cluster window.
+
+    FDR (Benjamini-Hochberg) is applied within the cluster, i.e.
+    across the C(9,2) = 36 pairwise comparisons of this cluster.
+    """
+    mean_auc = X[:, :, start_idx : end_idx + 1].mean(axis=2)
+
+    labels = [condition_label(d, r) for d, r in CONDITION_ORDER]
+    n_subjects = mean_auc.shape[0]
+
+    rows = []
+    for i, j in combinations(range(N_CONDITIONS), 2):
+        a = mean_auc[:, i]
+        b = mean_auc[:, j]
+        t_stat, p_val = stats.ttest_rel(a, b)
+
+        rows.append(
+            {
+                "question": "Q6",
+                "comparison": comparison_name,
+                "cluster_id": cluster_id,
+                "start_ms": times[start_idx] * 1000,
+                "end_ms": times[end_idx] * 1000,
+                "condition_a": labels[i],
+                "condition_b": labels[j],
+                "mean_auc_a": float(a.mean()),
+                "mean_auc_b": float(b.mean()),
+                "mean_diff_ab": float(a.mean() - b.mean()),
+                "t_stat": float(t_stat),
+                "p_uncorrected": float(p_val),
+                "n_subjects": n_subjects,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    df["p_fdr"] = benjamini_hochberg(df["p_uncorrected"].values)
+    df["significant_fdr"] = df["p_fdr"] < alpha
+
+    return df
+
+
+def build_posthoc_table(
+    X,
+    times,
+    results,
+    comparison_name,
+    alpha=POSTHOC_ALPHA,
+):
+    """
+    Run pairwise post-hoc for every significant cluster
+    and return a single concatenated DataFrame.
+    """
+    tables = []
+    for i, (cluster, p_val) in enumerate(
+        zip(results["clusters"], results["cluster_p_values"]),
+        start=1,
+    ):
+        if p_val >= CLUSTER_ALPHA:
+            continue
+
+        start, end = extract_cluster_bounds(cluster)
+
+        df = run_pairwise_posthoc_for_cluster(
+            X=X,
+            times=times,
+            start_idx=start,
+            end_idx=end,
+            comparison_name=comparison_name,
+            cluster_id=i,
+            alpha=alpha,
+        )
+        df["cluster_p_value"] = float(p_val)
+        tables.append(df)
+
+    if not tables:
+        return pd.DataFrame()
+
+    return pd.concat(tables, ignore_index=True)
+
+
+# ============================================================
+# 10c. PER-SUBJECT MEAN AUC TABLES + VISUALIZATION
+# ============================================================
+
+
+def build_per_subject_mean_auc_table(
+    X,
+    times,
+    results,
+    comparison_name,
+    kept_subjects,
+):
+    """
+    Long-format table: one row per (subject, cluster, condition).
+    """
+    rows = []
+    for i, (cluster, p_val) in enumerate(
+        zip(results["clusters"], results["cluster_p_values"]),
+        start=1,
+    ):
+        if p_val >= CLUSTER_ALPHA:
+            continue
+
+        start, end = extract_cluster_bounds(cluster)
+        mean_auc = X[:, :, start : end + 1].mean(axis=2)
+
+        for subj_idx, subj in enumerate(kept_subjects):
+            for cond_idx, (dur, rel) in enumerate(CONDITION_ORDER):
+                rows.append(
+                    {
+                        "question": "Q6",
+                        "comparison": comparison_name,
+                        "cluster_id": i,
+                        "start_ms": times[start] * 1000,
+                        "end_ms": times[end] * 1000,
+                        "cluster_p_value": float(p_val),
+                        "subject": subj,
+                        "duration": dur,
+                        "relevance": rel,
+                        "condition": f"dur{dur}_{rel}",
+                        "mean_auc": float(mean_auc[subj_idx, cond_idx]),
+                    }
+                )
+
+    return pd.DataFrame(rows)
+
+
+def save_per_cluster_mean_auc_tables(df, table_dir, comparison_name):
+    """
+    Writes one wide-format CSV per cluster:
+    rows = subjects, columns = 9 conditions.
+    """
+    written = []
+    if df.empty:
+        return written
+
+    cond_order = [f"dur{d}_{r}" for d, r in CONDITION_ORDER]
+
+    for cluster_id, group in df.groupby("cluster_id"):
+        wide = (
+            group.pivot_table(
+                index="subject",
+                columns="condition",
+                values="mean_auc",
+            )
+            .reset_index()
+        )
+        wide = wide[["subject"] + cond_order]
+
+        fname = f"Q6_{comparison_name}_cluster{int(cluster_id)}_mean_auc.csv"
+        path = table_dir / fname
+        wide.to_csv(path, index=False)
+        written.append(path)
+
+    return written
+
+
+def build_highlights_table(posthoc_df):
+    """
+    Only FDR-significant pairs, with direction indicator.
+    """
+    if posthoc_df.empty:
+        return pd.DataFrame()
+
+    sig = posthoc_df[posthoc_df["significant_fdr"]].copy()
+    if sig.empty:
+        return sig
+
+    sig["higher"] = np.where(
+        sig["mean_diff_ab"] > 0,
+        sig["condition_a"],
+        sig["condition_b"],
+    )
+    sig["lower"] = np.where(
+        sig["mean_diff_ab"] > 0,
+        sig["condition_b"],
+        sig["condition_a"],
+    )
+    sig["abs_diff"] = sig["mean_diff_ab"].abs()
+
+    sig = sig.sort_values(
+        by=["comparison", "cluster_id", "p_fdr"]
+    ).reset_index(drop=True)
+
+    cols = [
+        "comparison",
+        "cluster_id",
+        "start_ms",
+        "end_ms",
+        "higher",
+        "lower",
+        "abs_diff",
+        "mean_auc_a",
+        "mean_auc_b",
+        "t_stat",
+        "p_uncorrected",
+        "p_fdr",
+    ]
+    return sig[cols]
+
+
+def plot_cluster_mean_auc(
+    X,
+    times,
+    results,
+    comparison_name,
+    output_path=None,
+):
+    """
+    For each significant cluster, a grouped bar plot:
+        x = duration, hue = relevance, y = mean AUC (SEM across subjects).
+    """
+    sig_clusters = []
+    for i, (cluster, p_val) in enumerate(
+        zip(results["clusters"], results["cluster_p_values"]),
+        start=1,
+    ):
+        if p_val >= CLUSTER_ALPHA:
+            continue
+        start, end = extract_cluster_bounds(cluster)
+        sig_clusters.append((i, start, end, p_val))
+
+    if not sig_clusters:
+        return None
+
+    n_clusters = len(sig_clusters)
+    n_dur = len(DURATIONS)
+    n_rel = len(RELEVANCES)
+
+    fig, axes = plt.subplots(
+        1,
+        n_clusters,
+        figsize=(4.2 * n_clusters, 4.2),
+        squeeze=False,
+    )
+    axes = axes[0]
+
+    colors = {
+        "target": "tab:red",
+        "relevant": "tab:orange",
+        "irrelevant": "tab:blue",
+    }
+
+    for ax_idx, (cluster_id, start, end, p_val) in enumerate(sig_clusters):
+        ax = axes[ax_idx]
+
+        mean_auc = X[:, :, start : end + 1].mean(axis=2)
+
+        x = np.arange(n_dur)
+        bar_width = 0.25
+
+        for r_idx, rel in enumerate(RELEVANCES):
+            means = []
+            sems = []
+            for d_idx in range(n_dur):
+                cond_idx = d_idx * n_rel + r_idx
+                vals = mean_auc[:, cond_idx]
+                means.append(vals.mean())
+                sems.append(vals.std(ddof=1) / np.sqrt(len(vals)))
+
+            ax.bar(
+                x + (r_idx - 1) * bar_width,
+                means,
+                bar_width,
+                yerr=sems,
+                capsize=3,
+                color=colors[rel],
+                label=rel if ax_idx == 0 else None,
+            )
+
+        ax.axhline(0.5, linestyle="--", color="black", linewidth=1)
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{d} ms" for d in DURATIONS])
+        ax.set_ylabel("Mean AUC" if ax_idx == 0 else "")
+        ax.set_title(
+            f"Cluster {cluster_id} "
+            f"({start * 1000:.0f}–{end * 1000:.0f} ms)\n"
+            f"p = {p_val:.4f}"
+        )
+        ax.grid(alpha=0.15, axis="y")
+
+    axes[0].legend(loc="best", fontsize=8)
+    fig.suptitle(
+        f"[{comparison_name}] Mean AUC per condition within each significant cluster",
+        y=1.02,
+    )
+    fig.tight_layout()
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=300, bbox_inches="tight")
+        print(f"Figure saved to:\n{output_path}")
+
+    plt.close(fig)
 
 
 # ============================================================
@@ -679,9 +976,7 @@ def run_one_comparison(
         comparison_name=comp_name,
     )
 
-    # --------------------------------------------------------
     # Save NPZ
-    # --------------------------------------------------------
     npz_path = (
         group_data_dir / f"Q6_{comp_name}_interaction_cluster.npz"
     )
@@ -693,9 +988,7 @@ def run_one_comparison(
         comparison_name=comp_name,
     )
 
-    # --------------------------------------------------------
-    # Plot
-    # --------------------------------------------------------
+    # Plot (F + per-duration curves)
     png_path = (
         figures_dir / f"Q6_{comp_name}_interaction_cluster.png"
     )
@@ -707,9 +1000,7 @@ def run_one_comparison(
         output_path=png_path,
     )
 
-    # --------------------------------------------------------
     # Cluster table
-    # --------------------------------------------------------
     table = build_cluster_table(
         results=results,
         times=times,
@@ -729,6 +1020,7 @@ def run_one_comparison(
             print(
                 f"  Cluster {int(row['cluster_id'])} | "
                 f"{row['start_ms']:.0f}–{row['end_ms']:.0f} ms | "
+                f"mass={row['mass']:.2f} | "
                 f"peak F={row['peak_F']:.3f} @ "
                 f"{row['peak_time_ms']:.0f} ms | "
                 f"p={row['p_value']:.4f}"
@@ -736,7 +1028,82 @@ def run_one_comparison(
     else:
         print("No significant clusters.")
 
-    return table
+    # --------------------------------------------------------
+    # Post-hoc pairwise t-tests
+    # --------------------------------------------------------
+    posthoc_table = build_posthoc_table(
+        X=X,
+        times=times,
+        results=results,
+        comparison_name=comp_name,
+        alpha=POSTHOC_ALPHA,
+    )
+
+    if not posthoc_table.empty:
+        posthoc_path = (
+            table_dir / f"Q6_{comp_name}_posthoc_pairwise.csv"
+        )
+        posthoc_table.to_csv(posthoc_path, index=False)
+        print(f"Post-hoc table saved to:\n{posthoc_path}")
+
+        n_sig_pairs = int(posthoc_table["significant_fdr"].sum())
+        print(
+            f"  FDR-significant pairwise comparisons: "
+            f"{n_sig_pairs} / {len(posthoc_table)}"
+        )
+
+        highlights = build_highlights_table(posthoc_table)
+        if not highlights.empty:
+            highlights_path = (
+                table_dir / f"Q6_{comp_name}_posthoc_highlights.csv"
+            )
+            highlights.to_csv(highlights_path, index=False)
+            print(f"Highlights saved to:\n{highlights_path}")
+    else:
+        print("No significant clusters → no post-hoc.")
+
+    # --------------------------------------------------------
+    # Per-subject mean AUC tables
+    # --------------------------------------------------------
+    per_subj_df = build_per_subject_mean_auc_table(
+        X=X,
+        times=times,
+        results=results,
+        comparison_name=comp_name,
+        kept_subjects=kept_subjects,
+    )
+
+    if not per_subj_df.empty:
+        master_subj_path = (
+            table_dir / f"Q6_{comp_name}_mean_auc_per_subject.csv"
+        )
+        per_subj_df.to_csv(master_subj_path, index=False)
+        print(f"Per-subject mean AUC (long) saved to:\n{master_subj_path}")
+
+        written = save_per_cluster_mean_auc_tables(
+            df=per_subj_df,
+            table_dir=table_dir,
+            comparison_name=comp_name,
+        )
+        print(f"  Wrote {len(written)} per-cluster wide CSVs:")
+        for p in written:
+            print(f"    {p.name}")
+
+    # --------------------------------------------------------
+    # Bar-plot figure per cluster
+    # --------------------------------------------------------
+    bar_path = (
+        figures_dir / f"Q6_{comp_name}_cluster_mean_auc_bars.png"
+    )
+    plot_cluster_mean_auc(
+        X=X,
+        times=times,
+        results=results,
+        comparison_name=comp_name,
+        output_path=bar_path,
+    )
+
+    return table, posthoc_table, per_subj_df
 
 
 # ============================================================
@@ -763,17 +1130,13 @@ if __name__ == "__main__":
         "CB022", "CB023", "CB024", "CB027", "CB028", "CB029",
         "CB030", "CB031", "CB035", "CB036", "CB038", "CB039",
         "CB040", "CB041", "CB042", "CB044", "CB045", "CB049",
-        "CB051", "CB056", "CB060", "CB061", "CB063", "CB065",
-        "CB069", "CB071", "CB072", "CB073", "CB074", "CB078",
-        "CB081", "CB084", "CB085", "CB999",
+        "CB050", "CB051", "CB056", "CB060", "CB061", "CB063",
+        "CB065", "CB069", "CB071", "CB072", "CB073", "CB074",
+        "CB078", "CB081", "CB084", "CB085", "CB999",
     ]
 
     # --------------------------------------------------------
     # COMPARISONS TO RUN
-    # --------------------------------------------------------
-    # None            -> full library
-    # list of strings -> subset of names
-    # list of dicts   -> ad-hoc
     # --------------------------------------------------------
 
     COMPARISONS_TO_RUN = None
@@ -826,20 +1189,25 @@ if __name__ == "__main__":
     print("=" * 70)
     print("Q6 — CLUSTER-BASED REPEATED-MEASURES ANOVA")
     print("Interaction: Duration × Relevance (A:B)")
+    print("+ Post-hoc pairwise paired t-tests (FDR per cluster)")
+    print("+ Per-subject mean AUC tables + bar-plot figures")
     print("=" * 70)
     print(f"Subjects     : {len(subjects)}")
     print(f"Comparisons  : {len(selected_comparisons)}")
     print(f"Permutations : {N_PERMUTATIONS}")
     print(f"Factors      : {FACTOR_LEVELS}, effect = {EFFECTS}")
+    print(f"Post-hoc α   : {POSTHOC_ALPHA} (FDR within each cluster)")
 
     # --------------------------------------------------------
     # LOOP
     # --------------------------------------------------------
 
     master_tables = []
+    master_posthoc = []
+    master_subj = []
 
     for comparison in selected_comparisons:
-        table = run_one_comparison(
+        result = run_one_comparison(
             comparison=comparison,
             subjects=subjects,
             subjects_root=subjects_root,
@@ -848,11 +1216,20 @@ if __name__ == "__main__":
             table_dir=table_dir,
         )
 
+        if result is None:
+            continue
+
+        table, posthoc_table, per_subj_df = result
+
         if table is not None and not table.empty:
             master_tables.append(table)
+        if posthoc_table is not None and not posthoc_table.empty:
+            master_posthoc.append(posthoc_table)
+        if per_subj_df is not None and not per_subj_df.empty:
+            master_subj.append(per_subj_df)
 
     # --------------------------------------------------------
-    # MASTER TABLE
+    # MASTER CLUSTER TABLE
     # --------------------------------------------------------
 
     print()
@@ -864,18 +1241,73 @@ if __name__ == "__main__":
         master_df = pd.concat(master_tables, ignore_index=True)
         master_path = table_dir / "ALL_Q6_interaction_cluster_table.csv"
         master_df.to_csv(master_path, index=False)
-        print(f"Master table saved to:\n{master_path}")
+        print(f"Master cluster table saved to:\n{master_path}")
         print()
         print(f"Total significant clusters: {len(master_df)}")
         print()
         print("Breakdown by comparison:")
-        print(master_df.groupby("comparison").size())
+        print(master_df.groupby("analysis_name").size())
     else:
-        print("No significant clusters found in any comparison.")
         master_df = pd.DataFrame()
         master_path = table_dir / "ALL_Q6_interaction_cluster_table.csv"
         master_df.to_csv(master_path, index=False)
-        print(f"Empty master table saved to:\n{master_path}")
+        print("No significant clusters found in any comparison.")
+
+    # --------------------------------------------------------
+    # MASTER POST-HOC TABLE
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("BUILDING MASTER POST-HOC TABLE")
+    print("=" * 70)
+
+    if master_posthoc:
+        master_ph = pd.concat(master_posthoc, ignore_index=True)
+        master_ph_path = table_dir / "ALL_Q6_posthoc_pairwise.csv"
+        master_ph.to_csv(master_ph_path, index=False)
+        print(f"Master post-hoc table saved to:\n{master_ph_path}")
+
+        master_hl = build_highlights_table(master_ph)
+        master_hl_path = table_dir / "ALL_Q6_posthoc_highlights.csv"
+        master_hl.to_csv(master_hl_path, index=False)
+        print(f"Master highlights table saved to:\n{master_hl_path}")
+        print()
+        print(f"Total pairwise tests        : {len(master_ph)}")
+        print(f"FDR-significant pairwise    : {len(master_hl)}")
+        print()
+        if not master_hl.empty:
+            print("Highlights (top 20 by p_fdr):")
+            top = master_hl.sort_values("p_fdr").head(20)
+            for _, row in top.iterrows():
+                print(
+                    f"  {row['comparison']} | cluster {int(row['cluster_id'])} | "
+                    f"{row['higher']} > {row['lower']} | "
+                    f"Δ={row['abs_diff']:+.3f} | p_fdr={row['p_fdr']:.4f}"
+                )
+    else:
+        master_ph = pd.DataFrame()
+        master_ph_path = table_dir / "ALL_Q6_posthoc_pairwise.csv"
+        master_ph.to_csv(master_ph_path, index=False)
+        print("No post-hoc results (no significant clusters).")
+
+    # --------------------------------------------------------
+    # MASTER PER-SUBJECT MEAN AUC TABLE
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print("BUILDING MASTER PER-SUBJECT TABLE")
+    print("=" * 70)
+
+    if master_subj:
+        master_subj_df = pd.concat(master_subj, ignore_index=True)
+        master_subj_path = table_dir / "ALL_Q6_mean_auc_per_subject.csv"
+        master_subj_df.to_csv(master_subj_path, index=False)
+        print(f"Master per-subject table saved to:\n{master_subj_path}")
+        print(f"Total rows: {len(master_subj_df)}")
+    else:
+        print("No per-subject data (no significant clusters).")
 
     print()
     print("=" * 70)
