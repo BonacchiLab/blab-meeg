@@ -31,7 +31,7 @@ RANDOM_STATE = 19
 # Contrast direction:
 #   "two" -> H1: A != B
 #   "one" -> H1: A > B
-TAIL = "one"
+TAIL = "two"
 
 
 # ============================================================
@@ -1010,7 +1010,6 @@ if __name__ == "__main__":
     # --------------------------------------------------------
     # SUBJECTS
     # --------------------------------------------------------
-    
     subjects = [
         "CA102",
         "CA103",
@@ -1025,6 +1024,7 @@ if __name__ == "__main__":
         "CA114",
         "CA116",
         "CA118",
+        "CA121",
         "CA123",
         "CA124",
         "CA125",
@@ -1033,6 +1033,7 @@ if __name__ == "__main__":
         "CA128",
         "CA131",
         "CA132",
+        "CA133",
         "CA134",
         "CA136",
         "CA138",
@@ -1064,8 +1065,50 @@ if __name__ == "__main__":
         "CB003",
         "CB006",
         "CB008",
-    ]
-
+        "CB011",
+        "CB012",
+        "CB013",
+        "CB015",
+        "CB016",
+        "CB019",
+        "CB020",
+        "CB022",
+        "CB023",
+        "CB024",
+        "CB027",
+        "CB028",
+        "CB029",
+        "CB030",
+        "CB031",
+        "CB035",
+        "CB036",
+        "CB038",
+        "CB039",
+        "CB040",
+        "CB041",
+        "CB042",
+        "CB044",
+        "CB045",
+        "CB049",
+        "CB050",
+        "CB051",
+        "CB056",
+        "CB060",
+        "CB061",
+        "CB063",
+        "CB065",
+        "CB069",
+        "CB071",
+        "CB072",
+        "CB073",
+        "CB074",
+        "CB078",
+        "CB081",
+        "CB084",
+        "CB085",
+        "CB999", 
+        ]
+    
     
     # --------------------------------------------------------
     # QUESTIONS TO RUN
@@ -1203,4 +1246,404 @@ if __name__ == "__main__":
     print("All contrast analyses completed")
     print("=" * 70)
 
+# %%
+# %%
+"""
+Summary plots — decoding CONTRASTS (differences) with cluster bars.
+
+Each plot is one (question, contrast, kind):
+    Q4 | 500 vs 1000 | Category vs Rest      -> 4 lines
+    Q4 | 500 vs 1000 | Category vs Category  -> 6 lines
+    Q5 | Target vs Relevant | Category vs Rest      -> 4 lines
+    Q5 | Target vs Relevant | Category vs Category  -> 6 lines
+    ...
+
+Each line = mean difference (A - B) across subjects for one category
+comparison, with ±SEM band. Bottom panel = significant cluster bars.
+
+Reads:
+  - {question}_{comp_name}_{contrast.name}_cluster-signperm_paired.npz
+    Each has curves_a, curves_b, cluster_information.
+
+Does NOT re-run any test — only reads and plots.
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+
+from utils.paths import create_output_folders
+
+sns.set_theme(style="whitegrid", context="notebook")
+
+
+# ============================================================
+# 1. USER SETTINGS
+# ============================================================
+
+RUN_MODES = ["Q4", "Q5"]
+
+DISPLAY_TMIN = -0.1
+DISPLAY_TMAX = 0.5
+
+SKIP_MISSING = True
+
+
+# ============================================================
+# 2. COMPARISONS AND CONTRASTS
+# ============================================================
+
+ALL_CATEGORIES = ["faces", "objects", "fonts", "false_fonts"]
+
+CATEGORY_LABELS = {
+    "faces": "Faces",
+    "objects": "Objects",
+    "fonts": "Fonts",
+    "false_fonts": "False Fonts",
+}
+
+PAIRS_1V1 = [
+    ("faces", "objects"),
+    ("faces", "fonts"),
+    ("faces", "false_fonts"),
+    ("objects", "fonts"),
+    ("objects", "false_fonts"),
+    ("fonts", "false_fonts"),
+]
+
+
+def make_1vrest_name(c):
+    return f"{c}_vs_rest"
+
+
+def make_1v1_name(a, b):
+    return f"{a}_vs_{b}"
+
+
+def pretty_1vrest_name(c):
+    return f"{CATEGORY_LABELS[c]} vs Rest"
+
+
+def pretty_1v1_name(a, b):
+    return f"{CATEGORY_LABELS[a]} vs {CATEGORY_LABELS[b]}"
+
+
+# ---- Contrasts ----
+# These must match the ones used in the paired cluster script:
+#   contrast["name"]     -> used in the .npz filename
+#   contrast["level_a"]  -> label_a in the paired .npz
+#   contrast["level_b"]  -> label_b in the paired .npz
+
+Q4_CONTRASTS = [
+    {"name": "500_vs_1000", "level_a": 500, "level_b": 1000},
+    {"name": "500_vs_1500", "level_a": 500, "level_b": 1500},
+    {"name": "1000_vs_1500", "level_a": 1000, "level_b": 1500},
+]
+
+Q5_CONTRASTS = [
+    {"name": "target_vs_relevant", "level_a": "target", "level_b": "relevant"},
+    {"name": "target_vs_irrelevant", "level_a": "target", "level_b": "irrelevant"},
+    {"name": "relevant_vs_irrelevant", "level_a": "relevant", "level_b": "irrelevant"},
+]
+
+
+# ============================================================
+# 3. PATHS
+# ============================================================
+
+def get_paths(subjects_root):
+    subjects_root = Path(subjects_root)
+    out = {
+        "subjects_root": subjects_root,
+        "group_data_dir": subjects_root / "Cohort_Results" / "Group_Data_Files",
+        "figures_dir": subjects_root / "Cohort_Results" / "Figures" / "Summary_contrasts",
+    }
+    out["figures_dir"].mkdir(parents=True, exist_ok=True)
+    return out
+
+
+# ============================================================
+# 4. LOADING
+# ============================================================
+
+def load_paired_npz(group_data_dir, question, contrast_name, skip_missing=True):
+    """Load the paired .npz for a given (question, contrast_name)."""
+    path = (Path(group_data_dir)
+            / f"{question}_{contrast_name}_cluster-signperm_paired.npz")
+    if not path.exists():
+        if skip_missing:
+            print(f"  [missing] {path.name}")
+            return None
+        raise FileNotFoundError(path)
+    d = np.load(path, allow_pickle=True)
+    curves_a = d["curves_a"].astype(float)
+    curves_b = d["curves_b"].astype(float)
+    return {
+        "times": d["times"].astype(float),
+        "diff_curves": curves_a - curves_b,
+        "cluster_information": d["cluster_information"].tolist(),
+        "label_a": str(d["label_a"]),
+        "label_b": str(d["label_b"]),
+    }
+
+
+# ============================================================
+# 5. PLOT
+# ============================================================
+
+def plot_contrast_summary(
+    comparisons_dict,
+    title,
+    ylabel,
+    output_path=None,
+    tmin=None,
+    tmax=None,
+    colors=None,
+    alpha_band=0.20,
+    cluster_lw=4.5,
+):
+    """
+    Plot mean difference (A - B) per comparison with cluster bars below.
+
+    comparisons_dict : dict
+        {label: {
+            "times":          (n_times,),
+            "diff_curves":    (n_subjects, n_times),
+            "cluster_information": list of dicts,
+        }}
+    """
+    labels = list(comparisons_dict.keys())
+    n_labels = len(labels)
+
+    if colors is None:
+        colors = sns.color_palette("colorblind", n_colors=n_labels)
+
+    fig = plt.figure(figsize=(11, 6.5))
+    gs = fig.add_gridspec(
+        2, 1,
+        height_ratios=[4, max(1.0, 0.35 * n_labels)],
+        hspace=0.10,
+    )
+    ax_top = fig.add_subplot(gs[0])
+    ax_bot = fig.add_subplot(gs[1], sharex=ax_top)
+
+    def _mask(t):
+        m = np.ones_like(t, dtype=bool)
+        if tmin is not None:
+            m &= t >= tmin
+        if tmax is not None:
+            m &= t <= tmax
+        return m
+
+    # --- Top: difference curves ---
+    for label, color in zip(labels, colors):
+        d = comparisons_dict[label]
+        t = d["times"]
+        diff = d["diff_curves"]
+        m = _mask(t)
+
+        mean = diff.mean(axis=0)[m]
+        if diff.shape[0] > 1:
+            sem = diff.std(axis=0, ddof=1)[m] / np.sqrt(diff.shape[0])
+        else:
+            sem = np.zeros_like(mean)
+
+        ax_top.plot(t[m] * 1000, mean, color=color, lw=1.8, label=label)
+        ax_top.fill_between(t[m] * 1000, mean - sem, mean + sem,
+                            color=color, alpha=alpha_band)
+
+    ax_top.axhline(0, color="gray", ls="--", lw=1, label="zero")
+    ax_top.axvline(0, color="gray", ls=":", lw=1)
+
+    ax_top.set_ylabel(ylabel)
+    ax_top.set_title(title)
+    ax_top.legend(loc="best", fontsize=8)
+    ax_top.grid(alpha=0.15)
+    ax_top.tick_params(labelbottom=False)
+
+    # --- Bottom: cluster bars ---
+    for i, (label, color) in enumerate(zip(labels, colors)):
+        y = n_labels - i
+        for info in comparisons_dict[label]["cluster_information"]:
+            ax_bot.plot(
+                [info["start_time"] * 1000, info["end_time"] * 1000],
+                [y, y],
+                color=color,
+                lw=cluster_lw,
+                solid_capstyle="butt",
+            )
+
+    ax_bot.set_ylim(0.5, n_labels + 0.5)
+    ax_bot.set_yticks([])
+    ax_bot.set_xlabel("Time (ms)")
+    ax_bot.grid(alpha=0.15, axis="x")
+
+    x0 = (tmin if tmin is not None else -0.2) * 1000
+    x1 = (tmax if tmax is not None else 2.0) * 1000
+    ax_top.set_xlim(x0, x1)
+
+    fig.tight_layout()
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=300, bbox_inches="tight")
+        print(f"Figure saved to:\n{output_path}")
+        plt.close(fig)
+
+    return fig
+
+
+# ============================================================
+# 6. BUILD PLOTS
+# ============================================================
+
+def _contrast_name(comp_name, contrast):
+    return f"{comp_name}_{contrast['name']}"
+
+
+def _contrast_label(question, contrast):
+    if question == "Q4":
+        return f"{contrast['level_a']} vs {contrast['level_b']}"
+    elif question == "Q5":
+        a = str(contrast["level_a"]).capitalize()
+        b = str(contrast["level_b"]).capitalize()
+        return f"{a} vs {b}"
+    else:
+        return contrast["name"]
+
+
+def build_plot(
+    question,
+    contrast,
+    kind,             # "1vrest" or "1v1"
+    group_data_dir,
+    figures_dir,
+):
+    """
+    Build one plot for one (question, contrast, kind).
+
+    kind = "1vrest" -> 4 lines (category vs rest)
+    kind = "1v1"    -> 6 lines (category vs category)
+    """
+    # --- Which comparisons belong to this kind? ---
+    if kind == "1vrest":
+        comparisons = [(make_1vrest_name(c), pretty_1vrest_name(c))
+                       for c in ALL_CATEGORIES]
+    elif kind == "1v1":
+        comparisons = [(make_1v1_name(a, b), pretty_1v1_name(a, b))
+                       for a, b in PAIRS_1V1]
+    else:
+        raise ValueError(f"Unknown kind: {kind}")
+
+    # --- Collect the differences ---
+    comp_dict = {}
+    for comp_name, pretty in comparisons:
+        full = _contrast_name(comp_name, contrast)
+        paired = load_paired_npz(
+            group_data_dir=group_data_dir,
+            question=question,
+            contrast_name=full,
+            skip_missing=SKIP_MISSING,
+        )
+        if paired is None:
+            continue
+        comp_dict[pretty] = {
+            "times": paired["times"],
+            "diff_curves": paired["diff_curves"],
+            "cluster_information": paired["cluster_information"],
+        }
+
+    if not comp_dict:
+        print(f"  No data for {question} | {contrast['name']} | {kind}")
+        return None
+
+    # --- Title / labels ---
+    clabel = _contrast_label(question, contrast)
+    ylabel = "AUC difference (A − B)"
+    kind_label = "Category vs Rest" if kind == "1vrest" else "Category vs Category"
+    title = f"{question} — {clabel} — {kind_label}"
+
+    # --- Output ---
+    contrast_safe = contrast["name"]
+    out_path = figures_dir / f"{question}_{contrast_safe}_{kind}.png"
+
+    plot_contrast_summary(
+        comparisons_dict=comp_dict,
+        title=title,
+        ylabel=ylabel,
+        output_path=out_path,
+        tmin=DISPLAY_TMIN,
+        tmax=DISPLAY_TMAX,
+    )
+
+    return out_path
+
+
+# ============================================================
+# 7. GENERATE ALL
+# ============================================================
+
+def generate_all_contrast_plots(subjects_root, run_modes=None):
+    paths = get_paths(subjects_root)
+    group_data_dir = paths["group_data_dir"]
+    figures_dir = paths["figures_dir"]
+
+    if run_modes is None:
+        run_modes = ["Q4", "Q5"]
+
+    for q in run_modes:
+        if q == "Q4":
+            contrasts = Q4_CONTRASTS
+        elif q == "Q5":
+            contrasts = Q5_CONTRASTS
+        else:
+            raise ValueError(f"Unknown question: {q}")
+
+        print()
+        print("=" * 70)
+        print(f"{q} — {len(contrasts)} contrasts × 2 kinds (1vrest, 1v1)")
+        print("=" * 70)
+
+        for contrast in contrasts:
+            for kind in ("1vrest", "1v1"):
+                build_plot(
+                    question=q,
+                    contrast=contrast,
+                    kind=kind,
+                    group_data_dir=group_data_dir,
+                    figures_dir=figures_dir,
+                )
+
+
+# ============================================================
+# 8. MAIN
+# ============================================================
+
+if __name__ == "__main__":
+
+    subjects_root = Path(
+        "/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT"
+    )
+
+    RUN_MODES = ["Q4", "Q5"]
+
+    print("=" * 70)
+    print("SUMMARY PLOTS — CONTRASTS (differences) with cluster bars")
+    print("=" * 70)
+    print(f"Subjects root : {subjects_root}")
+    print(f"Run modes     : {RUN_MODES}")
+    print(f"Display window: {DISPLAY_TMIN} to {DISPLAY_TMAX} s")
+
+    generate_all_contrast_plots(
+        subjects_root=subjects_root,
+        run_modes=RUN_MODES,
+    )
+
+    print()
+    print("=" * 70)
+    print("All contrast summary plots done.")
+    print("=" * 70)
 # %%
