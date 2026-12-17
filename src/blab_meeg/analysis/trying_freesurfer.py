@@ -1,4 +1,12 @@
 #%%
+import sys
+print(sys.executable)
+print(sys.path)
+
+
+
+
+#%%
 from pathlib import Path
 import shutil
 from blab_meeg.utils.paths import create_output_folders
@@ -49,7 +57,7 @@ def convert_dicom_to_nifti(subject, paths):
     # ---------------------------------------------------------
 
     dicom_folder = Path(
-        f"/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE/{subject}/{subject}__MR"
+        f"/mnt/data/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE/{subject}/{subject}__MR"
     )
 
     # ---------------------------------------------------------
@@ -123,8 +131,8 @@ def run_recon_all(subject, nifti_file, paths):
         "recon-all",
         "-subject",
         subject,
-        "-i",
-        str(nifti_file),
+        #"-i",
+        #str(nifti_file),
         "-all",
     ]
 
@@ -142,7 +150,7 @@ def run_recon_all(subject, nifti_file, paths):
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
@@ -267,7 +275,7 @@ def run_source_and_bem(subject, paths):
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
@@ -317,7 +325,7 @@ def run_coregistration(subject, raw_file, paths):
     return trans_file
 
 if __name__ == "__main__":
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
@@ -344,7 +352,7 @@ import mne
 from blab_meeg.utils.paths import create_output_folders
 
 
-subject = "CA107"
+subject = "CA118"
 
 paths = create_output_folders(subject)
 
@@ -453,7 +461,7 @@ def make_forward_solution(subject, raw_file, paths):
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
@@ -476,7 +484,7 @@ import mne
 
 from blab_meeg.utils.paths import create_output_folders
 
-inroot = Path("/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE")
+inroot = Path("/mnt/data/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE")
 
 paths = create_output_folders(subject)
 
@@ -526,7 +534,7 @@ def make_inverse_operator(
 
     raw = mne.io.read_raw_fif(raw_file, preload=False)
 
-    inroot = Path("/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE")
+    inroot = Path("/mnt/data/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE")
 
     noise_file = inroot / subject / f"{subject}_RNoise_MEEG" / f"{subject}_MEEG_1_Rnoise.fif"
 
@@ -564,7 +572,7 @@ def make_inverse_operator(
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
@@ -574,9 +582,11 @@ if __name__ == "__main__":
     )
 
     epochs_file = (
-        paths["phase1_epochs"]
-        / f"{subject}_04_epochs_meg_Phase1_epo.fif"
+        paths["phase2_epochs"]
+        / f"{subject}_04_epochs_meg_Phase2_epo.fif"
     )
+    #/mnt/data/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT/CA118/Preproc/04_epochs/Phase2_onset_-200_2000ms
+    #CA118_04_epochs_meg_Phase2_epo.fif
 
     make_inverse_operator(
         subject,
@@ -584,7 +594,7 @@ if __name__ == "__main__":
         epochs_file,
         paths,
     )
-# %%
+
 #%%
 from pathlib import Path
 
@@ -630,29 +640,28 @@ def compute_source_estimates(
         lambda2=1 / 9,
         method="dSPM",
         pick_ori=None,
+        return_generator=True,
     )
 
+    n_saved = 0
     for i, stc in enumerate(stcs):
+        stc.save(output_folder / f"{subject}_{i:04d}", overwrite=True)
+        n_saved += 1
+        del stc
 
-        stc.save(
-            output_folder
-            / f"{subject}_{i:04d}"
-        )
+    print(f"{n_saved} source estimates guardadas.")
 
-    print(f"{len(stcs)} source estimates guardadas.")
-
-    return stcs
-
+    return n_saved   # ou return None, ou return output_folder
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
     epochs_file = (
-        paths["phase1_epochs"]
-        / f"{subject}_04_epochs_meg_Phase1_epo.fif"
+        paths["phase2_epochs"]
+        / f"{subject}_04_epochs_meg_Phase2_epo.fif"
     )
 
     inverse_file = (
@@ -668,6 +677,74 @@ if __name__ == "__main__":
         paths,
     )
 # %%
+
+#teste 1 
+
+import os
+import sys
+import mne
+
+print("Python:", sys.version)
+print("MNE:", mne.__version__)
+
+print("\n--- QT ENVIRONMENT ---")
+print("QT_API:", os.environ.get("QT_API"))
+print("QT_QPA_PLATFORM:", os.environ.get("QT_QPA_PLATFORM"))
+print("XDG_SESSION_TYPE:", os.environ.get("XDG_SESSION_TYPE"))
+
+print("\n--- MNE SYSTEM INFO ---")
+mne.sys_info()
+
+
+#%%
+
+#teste 2 
+
+import pyvista as pv
+from pyvistaqt import BackgroundPlotter
+
+plotter = BackgroundPlotter()
+plotter.add_mesh(pv.Sphere())
+
+#%%
+
+#teste 3 
+mne.viz.set_3d_backend("notebook")
+
+#%%
+
+#teste 4
+import os
+
+# Force Qt to use XWayland instead of native Wayland
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+import pyvista as pv
+from pyvistaqt import BackgroundPlotter
+
+plotter = BackgroundPlotter()
+plotter.add_mesh(pv.Sphere())
+
+print("PyVistaQt window opened successfully!")
+
+
+#%%
+
+#teste 5
+
+import os
+
+# Force Qt to use XWayland
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+import mne
+
+mne.viz.set_3d_backend("pyvistaqt")
+
+print("3D backend:", mne.viz.get_3d_backend())
+
+
+
 
 # %%
 from pathlib import Path
@@ -719,6 +796,7 @@ def explore_single_stc(
         cortex="low_contrast",
         views="lat",
         time_viewer=True,
+        show_traces=False,
         clim="auto",
     )
 
@@ -727,13 +805,13 @@ def explore_single_stc(
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
     epochs_file = (
-        paths["phase1_epochs"]
-        / f"{subject}_04_epochs_meg_Phase1_epo.fif"
+        paths["phase2_epochs"]
+        / f"{subject}_04_epochs_meg_Phase2_epo.fif"
     )
     
     inverse_file = (
@@ -751,6 +829,8 @@ if __name__ == "__main__":
         epoch_index=0,
         method="dSPM",
     )
+# %%
+
 # %%
 # %%
 from pathlib import Path
@@ -844,13 +924,13 @@ def explore_average_stc(
 
 if __name__ == "__main__":
 
-    subject = "CA107"
+    subject = "CA118"
 
     paths = create_output_folders(subject)
 
     epochs_file = (
-        paths["phase1_epochs"]
-        / f"{subject}_04_epochs_meg_Phase1_epo.fif"
+        paths["phase2_epochs"]
+        / f"{subject}_04_epochs_meg_Phase2_epo.fif"
     )
 
     inverse_file = (

@@ -1,6 +1,8 @@
-#%%
+
 import mne
 from pathlib import Path
+import gc
+import matplotlib.pyplot as plt
 
 from blab_meeg.utils.paths import create_output_folders
 from blab_meeg.utils.epochs_related_functions import (
@@ -25,6 +27,14 @@ METHOD_CONFIGS = {
     "eeg": {
         "picks": dict(eeg=True),
         "reject": dict(eeg=200e-6),
+    },
+        # NOVO: grads + mags juntos, com reject em ambos
+    "meg": {
+        "picks": dict(meg=True),   # apanha grads E mags
+        "reject": dict(
+            grad=4000e-13,
+            mag=6000e-15,
+        ),
     },
 }
 
@@ -118,6 +128,7 @@ def run_epochs_onset_creator(
             "grad": {"grad", "meg"},   # aceitar ambos por compatibilidade
             "mag":  {"mag",  "meg"},
             "eeg":  {"eeg"},
+            "meg":  {"grad", "mag", "meg"},
         }
 
         if not (method_type_map[m] & available_types):
@@ -359,45 +370,152 @@ def run_epoch_offset_creator(
 
 
 if __name__ == "__main__":
-    # Meter a pasta do sujeito
-    inroot_dir = Path("/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE")
-    subject = "CA107"
-
-    out_paths = create_output_folders(subject=subject, inroot=inroot_dir)
-
-    outroot_dir = r"/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT"
-    sub_dur_outdir = Path(rf"{outroot_dir}/{subject}/Preproc/03_ica")
-
-    raw_concat = mne.io.read_raw_fif(
-        rf"/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT/{subject}/Preproc/03_ica/{subject}_03_ica_concat_raw.fif",
-        preload=True,
-    )
+    inroot_dir = Path("/mnt/data/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE")
+    outroot_dir = Path("/mnt/data/home/blab/COGITATE/DATA/COG_MEEG_EXP1_RELEASE_OUTPUT")
 
     # ------------------------------------------------------------
     # Escolhe o método aqui:
-    #   "grad"  → só gradiómetros (o teu caso)
+    #   "grad"  → só gradiómetros
     #   "mag"   → só magnetómetros
     #   "eeg"   → só EEG
+    #   "meg"   → grads + mags
     #   "all"   → os três em separado
     # ------------------------------------------------------------
-    METHOD = "grad"
+    METHOD = "meg"
 
-    run_epochs_onset_creator(
-        raw_concat=raw_concat,
-        out_paths=out_paths,
-        subject=subject,
-        method=METHOD,
-        baseline=(-0.1, 0),
-        tmin=-0.1,
-        tmax=0.5,
-        l_freq=1.0,
-        h_freq=35.0,
-    )
+    # ============================================================
+    # 0) Lista de sujeitos a processar
+    # ============================================================
+    """ 
+    SUBJECTS = [
+        "CA103", "CA106", "CA107", "CA108", "CA109", "CA112", "CA113",
+        "CA114", "CA116", "CA118", "CA121", "CA123", "CA124", "CA125",
+        "CA126", "CA127", "CA128", "CA131", "CA132", "CA133", "CA134",
+        "CA136", "CA138", "CA139", "CA140", "CA142", "CA144", "CA145",
+        "CA146", "CA147", "CA148", "CA150", "CA151", "CA154", "CA158",
+        "CA160", "CA163", "CA166", "CA167", "CA169", "CA170", "CA172",
+        "CA173", "CA174", "CA176",
+        "CB001", "CB002", "CB003", "CB006", "CB008", "CB009", "CB011",
+        "CB012", "CB013", "CB015", "CB016", "CB019", "CB020", "CB022",
+        "CB023", "CB024", "CB027", "CB028", "CB029", "CB030", "CB031",
+        "CB035", "CB036", "CB038", "CB039", "CB040", "CB041", "CB042",
+        "CB044", "CB045", "CB049", "CB050", "CB051", "CB056", "CB060",
+        "CB061", "CB063", "CB065", "CB069", "CB071", "CB072", "CB073",
+        "CB074", "CB078", "CB081", "CB082", "CB084", "CB085", "CB999",
+    ]
+    """
 
-    # Exemplo para offset epochs (depois de teres a Phase2 feita):
-    # run_epoch_offset_creator(
-    #     out_paths=out_paths,
-    #     subject=subject,
-    #     method=METHOD,
-    #     crop=True,
-    # )
+    SUBJECTS = [
+        "CA147", "CA148", "CA150", "CA151", "CA154", "CA158",
+        "CA160", "CA163", "CA166", "CA167", "CA169", "CA170", "CA172",
+        "CA173", "CA174", "CA176",
+        "CB001", "CB002", "CB003", "CB006", "CB008", "CB009", "CB011",
+        "CB012", "CB013", "CB015", "CB016", "CB019", "CB020", "CB022",
+        "CB023", "CB024", "CB027", "CB028", "CB029", "CB030", "CB031",
+        "CB035", "CB036", "CB038", "CB039", "CB040", "CB041", "CB042",
+        "CB044", "CB045", "CB049", "CB050", "CB051", "CB056", "CB060",
+        "CB061", "CB063", "CB065", "CB069", "CB071", "CB072", "CB073",
+        "CB074", "CB078", "CB081", "CB082", "CB084", "CB085", "CB999",
+    ]
+
+
+    # ============================================================
+    # 1) Verificar quem tem ICA antes de começar
+    # ============================================================
+    print(f"A verificar ficheiros ICA para {len(SUBJECTS)} sujeito(s)...\n")
+
+    def _ica_path(subject: str) -> Path:
+        return (
+            outroot_dir
+            / subject
+            / "Preproc"
+            / "03_ica"
+            / f"{subject}_03_ica_concat_raw.fif"
+        )
+
+    available = []
+    missing_ica = []
+    for subj in SUBJECTS:
+        if _ica_path(subj).exists():
+            available.append(subj)
+        else:
+            missing_ica.append(subj)
+
+    print(f"Com ICA     : {len(available)}")
+    print(f"Sem ICA     : {len(missing_ica)}")
+
+    if missing_ica:
+        print("\nSujeitos SEM ficheiro ICA (vão ser saltados):")
+        for s in missing_ica:
+            print(f"  - {s}")
+
+    if not available:
+        raise RuntimeError(
+            "Nenhum sujeito tem ficheiro ICA. Nada a fazer."
+        )
+
+    print(f"\nA processar {len(available)} sujeito(s):")
+    for s in available:
+        print(f"  - {s}")
+
+    failed = {}
+
+    # ============================================================
+    # 2) Loop por cada sujeito com ICA
+    # ============================================================
+    for i, subject in enumerate(available, start=1):
+        print(f"\n{'=' * 70}")
+        print(f"  [{i}/{len(available)}] {subject}   (method = {METHOD})")
+        print(f"{'=' * 70}")
+
+        raw_concat = None
+        try:
+            out_paths = create_output_folders(
+                subject=subject, inroot=inroot_dir
+            )
+
+            ica_file = _ica_path(subject)
+
+            raw_concat = mne.io.read_raw_fif(ica_file, preload=True)
+
+            run_epochs_onset_creator(
+                raw_concat=raw_concat,
+                out_paths=out_paths,
+                subject=subject,
+                method=METHOD,
+                baseline=(-0.2, 0),
+                tmin=-0.2,
+                tmax=2.0,
+                l_freq=1.0,
+                h_freq=35.0,
+            )
+
+        except Exception as e:
+            print(f"[ERRO] Sujeito {subject} falhou: {e}")
+            failed[subject] = str(e)
+
+        finally:
+            del raw_concat
+            plt.close("all")
+            gc.collect()
+
+    # ============================================================
+    # 3) Resumo final
+    # ============================================================
+    print("\n" + "=" * 70)
+    print("RESUMO FINAL")
+    print("=" * 70)
+    print(f"  Pedidos           : {len(SUBJECTS)}")
+    print(f"  Sem ICA (saltados): {len(missing_ica)}")
+    print(f"  Processados OK    : {len(available) - len(failed)}")
+    print(f"  Falhados          : {len(failed)}")
+
+    if missing_ica:
+        print("\nSaltados (sem ICA):")
+        for s in missing_ica:
+            print(f"  - {s}")
+
+    if failed:
+        print("\nSujeitos com erro:")
+        for s, msg in failed.items():
+            print(f"  - {s}: {msg}")
